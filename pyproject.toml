@@ -246,4 +246,5 @@ dev = [
     "pytest-cov",
     "pytest-timeout",
     "ty>=0.0.61",
+    "ruff==0.17.5",
 ]
