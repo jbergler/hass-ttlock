@@ -657,6 +657,34 @@ async def test_auth_errcode_from_get_locks_starts_reauth(
     assert _reauth_started(hass, config_entry)
 
 
+async def test_http_client_error_from_get_locks_is_a_setup_error(
+    hass, config_entry, aioclient_mock: AiohttpClientMocker
+):
+    """A 4xx from the API itself won't fix itself on retry."""
+    aioclient_mock.post("https://euapi.ttlock.com/v3/key/list", status=403)
+
+    await _setup_entry(hass, config_entry)
+
+    assert config_entry.state is ConfigEntryState.SETUP_ERROR
+
+
+async def test_auth_errcode_from_gateways_starts_reauth(
+    hass, config_entry, mock_api_responses, monkeypatch
+):
+    """The gateway coordinator must not wrap a dead token in UpdateFailed."""
+    mock_api_responses("default")
+
+    async def get_gateways_rejected(self: TTLockApi):
+        raise AuthFailed("API returned: token invalid", errcode=10004)
+
+    monkeypatch.setattr(TTLockApi, "get_gateways", get_gateways_rejected)
+
+    await _setup_entry(hass, config_entry)
+
+    assert config_entry.state is ConfigEntryState.SETUP_ERROR
+    assert _reauth_started(hass, config_entry)
+
+
 async def test_auth_errcode_while_polling_starts_reauth_and_stops_polling(
     hass, component_setup, config_entry, mock_api_responses, monkeypatch
 ):

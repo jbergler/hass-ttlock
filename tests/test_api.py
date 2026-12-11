@@ -411,6 +411,17 @@ class TestGetSensor:
 
         assert await ttlock_api.get_sensor(1) is None
 
+    async def test_raises_when_the_token_is_rejected(
+        self, ttlock_api: TTLockApi, mocker: AiohttpClientMocker
+    ):
+        """A dead token is not a missing sensor - it has to reach reauth."""
+        mocker.get(
+            f"{BASE}doorSensor/query", json={"errcode": 10004, "errmsg": "revoked"}
+        )
+
+        with pytest.raises(AuthFailed):
+            await ttlock_api.get_sensor(1)
+
 
 class TestLockUnlock:
     async def test_lock_succeeds(

@@ -333,3 +333,37 @@ async def test_reauth_rejects_a_different_account(hass: HomeAssistant):
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "wrong_account"
     assert entry.data["token"]["access_token"] == "dead"
+
+
+async def test_reauth_wrong_password_shows_the_login_form_again(hass: HomeAssistant):
+    """A rejected login keeps the user on the reauth form with TTLock's reason."""
+    entry, flow_id = await _reauth_to_auth_form(hass, {**TOKEN, "access_token": "dead"})
+
+    async def fake_token_request(self: TTLockAuthImplementation, data: dict) -> dict:
+        return {"errcode": 10007, "errmsg": "invalid account or invalid password"}
+
+    with patch.object(TTLockAuthImplementation, "_token_request", fake_token_request):
+        result = await hass.config_entries.flow.async_configure(
+            flow_id, {CONF_USERNAME: "user", CONF_PASSWORD: "wrong"}
+        )
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "auth"
+    assert result["errors"] == {"base": "invalid account or invalid password"}
+    assert entry.data["token"]["access_token"] == "dead"
+
+
+async def test_reauth_aborts_when_the_credential_is_gone(hass: HomeAssistant):
+    """Without the entry's developer app there is nothing to log in against."""
+    assert await async_setup_component(hass, "application_credentials", {})
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={"auth_implementation": "deleted", "token": TOKEN},
+    )
+    entry.add_to_hass(hass)
+
+    result = await entry.start_reauth_flow(hass)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "missing_configuration"
