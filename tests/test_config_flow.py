@@ -252,3 +252,118 @@ async def test_config_flow_ignores_other_integrations_webhook_ids(
 
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["data"][CONF_WEBHOOK_ID] != "other-wh"
+
+
+async def _reauth_to_auth_form(
+    hass: HomeAssistant, token: dict
+) -> tuple[MockConfigEntry, str]:
+    """A cn-region entry with a dead token, its reauth flow at the login form."""
+    assert await async_setup_component(hass, "application_credentials", {})
+    await async_import_client_credential(
+        hass, DOMAIN, ClientCredential("client-id", "client-secret"), "mocked"
+    )
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            "auth_implementation": "mocked",
+            "token": token,
+            CONF_REGION: "cn",
+            CONF_WEBHOOK_ID: "wh-keep",
+        },
+    )
+    entry.add_to_hass(hass)
+
+    result = await entry.start_reauth_flow(hass)
+    assert result["step_id"] == "reauth_confirm"
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "auth"
+    # Region is tied to the entry's developer app - not the user's to change.
+    schema = result["data_schema"]
+    assert schema is not None
+    assert CONF_REGION not in schema.schema
+    return entry, result["flow_id"]
+
+
+@pytest.mark.parametrize("stored_uid", [1234, None], ids=["uid", "no_uid"])
+async def test_reauth_replaces_only_the_token(
+    hass: HomeAssistant, stored_uid: int | None
+):
+    """Reauth logs in against the entry's region and keeps its webhook."""
+    dead_token = {**TOKEN, "access_token": "dead"}
+    if stored_uid is not None:
+        dead_token["uid"] = stored_uid
+    entry, flow_id = await _reauth_to_auth_form(hass, dead_token)
+    captured: dict[str, str] = {}
+
+    async def fake_token_request(self: TTLockAuthImplementation, data: dict) -> dict:
+        captured["token_url"] = self.token_url
+        return {**TOKEN, "uid": 1234}
+
+    with (
+        patch.object(TTLockAuthImplementation, "_token_request", fake_token_request),
+        patch("custom_components.ttlock.async_setup_entry", return_value=True),
+    ):
+        result = await hass.config_entries.flow.async_configure(
+            flow_id, {CONF_USERNAME: "user", CONF_PASSWORD: "pass"}
+        )
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reauth_successful"
+    assert captured["token_url"] == "https://cnapi.ttlock.com/oauth2/token"
+    assert entry.data["token"]["access_token"] == "access"
+    assert entry.data[CONF_WEBHOOK_ID] == "wh-keep"
+    assert entry.data[CONF_REGION] == "cn"
+
+
+async def test_reauth_rejects_a_different_account(hass: HomeAssistant):
+    """Logging in as another TTLock account would swap every lock on the entry."""
+    entry, flow_id = await _reauth_to_auth_form(
+        hass, {**TOKEN, "access_token": "dead", "uid": 1234}
+    )
+
+    async def fake_token_request(self: TTLockAuthImplementation, data: dict) -> dict:
+        return {**TOKEN, "uid": 9999}
+
+    with patch.object(TTLockAuthImplementation, "_token_request", fake_token_request):
+        result = await hass.config_entries.flow.async_configure(
+            flow_id, {CONF_USERNAME: "someone-else", CONF_PASSWORD: "pass"}
+        )
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "wrong_account"
+    assert entry.data["token"]["access_token"] == "dead"
+
+
+async def test_reauth_wrong_password_shows_the_login_form_again(hass: HomeAssistant):
+    """A rejected login keeps the user on the reauth form with TTLock's reason."""
+    entry, flow_id = await _reauth_to_auth_form(hass, {**TOKEN, "access_token": "dead"})
+
+    async def fake_token_request(self: TTLockAuthImplementation, data: dict) -> dict:
+        return {"errcode": 10007, "errmsg": "invalid account or invalid password"}
+
+    with patch.object(TTLockAuthImplementation, "_token_request", fake_token_request):
+        result = await hass.config_entries.flow.async_configure(
+            flow_id, {CONF_USERNAME: "user", CONF_PASSWORD: "wrong"}
+        )
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "auth"
+    assert result["errors"] == {"base": "invalid account or invalid password"}
+    assert entry.data["token"]["access_token"] == "dead"
+
+
+async def test_reauth_aborts_when_the_credential_is_gone(hass: HomeAssistant):
+    """Without the entry's developer app there is nothing to log in against."""
+    assert await async_setup_component(hass, "application_credentials", {})
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={"auth_implementation": "deleted", "token": TOKEN},
+    )
+    entry.add_to_hass(hass)
+
+    result = await entry.start_reauth_flow(hass)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "missing_configuration"

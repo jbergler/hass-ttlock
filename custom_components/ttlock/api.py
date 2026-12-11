@@ -22,13 +22,16 @@ timestamp) as query/form params — this is TTLock's own scheme layered on top
 of the OAuth token, handled by TTLockApi._add_auth. Requests go through
 TTLockApi.get/.post, which centralize this plus response parsing: TTLock
 returns HTTP 200 with an errcode/errmsg pair even on failure, so
-_parse_resp checks errcode and raises RequestFailed — an HTTP-level success
-does not mean the call succeeded.
+_parse_resp checks errcode and raises RequestFailed (AuthFailed for
+credential errcodes, which starts reauth) — an HTTP-level success does not
+mean the call succeeded. The token endpoint does the same, so
+TTLockAuthImplementation checks a refresh reply before it is stored.
 """
 
 import asyncio
 from collections.abc import Mapping
 from hashlib import md5
+from http import HTTPStatus
 import json
 import logging
 from secrets import token_hex
@@ -36,14 +39,22 @@ import time
 from typing import Any, cast
 from urllib.parse import urljoin
 
-from aiohttp import ClientResponse, ClientSession
+from aiohttp import ClientResponse, ClientSession, RequestInfo
+from multidict import CIMultiDict, CIMultiDictProxy
+from yarl import URL
 
 from homeassistant.components.application_credentials import AuthImplementation
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    HomeAssistantError,
+    OAuth2TokenRequestConnectionError,
+    OAuth2TokenRequestReauthError,
+    OAuth2TokenRequestTransientError,
+)
 from homeassistant.helpers import config_entry_oauth2_flow
 
 from .capture import LockTrafficCapture, log_and_capture
-from .const import DEFAULT_REGION, REGIONS, get_device_logger
+from .const import AUTH_ERRCODES, DEFAULT_REGION, REGIONS, get_device_logger
 from .models import (
     AccessLevel,
     AddPasscodeConfig,
@@ -84,6 +95,15 @@ class RequestFailed(HomeAssistantError):
         self.errcode = errcode
 
 
+class AuthFailed(RequestFailed, ConfigEntryAuthFailed):
+    """TTLock rejected the account's token or app credentials (AUTH_ERRCODES).
+
+    Also a ConfigEntryAuthFailed, so setup and DataUpdateCoordinator start
+    HA's reauth flow - and the coordinator stops polling with the dead token -
+    instead of retrying something only logging in again can fix (#391).
+    """
+
+
 class TTLockAuthImplementation(
     AuthImplementation,
 ):
@@ -99,7 +119,13 @@ class TTLockAuthImplementation(
         )
 
     async def _async_refresh_token(self, token: dict) -> dict:
-        """Refresh tokens."""
+        """Refresh tokens.
+
+        TTLock answers a rejected refresh with HTTP 200 and an errcode body,
+        so the HTTP-level checks in _token_request never fire. Merging that
+        body would keep the dead access_token and expires_in, and HA would
+        store it as valid for another full token lifetime (#391).
+        """
         new_token = await self._token_request(
             {
                 "grant_type": "refresh_token",
@@ -108,6 +134,23 @@ class TTLockAuthImplementation(
                 "refresh_token": token["refresh_token"],
             }
         )
+        if (errcode := new_token.get("errcode", 0)) != 0:
+            error = (
+                OAuth2TokenRequestReauthError
+                if errcode in AUTH_ERRCODES
+                else OAuth2TokenRequestTransientError
+            )
+            raise error(
+                request_info=RequestInfo(
+                    URL(self.token_url), "POST", CIMultiDictProxy(CIMultiDict())
+                ),
+                status=HTTPStatus.OK,
+                message=f"TTLock rejected the token refresh: errcode={errcode}, "
+                f"errmsg={new_token.get('errmsg')}",
+                domain=self.service_domain,
+            )
+        if not new_token.get("access_token"):
+            raise OAuth2TokenRequestConnectionError(domain=self.service_domain)
         return {**token, **new_token}
 
     async def async_resolve_external_data(self, external_data: Any) -> dict:
@@ -192,9 +235,10 @@ class TTLockApi:
         resp.raise_for_status()
 
         res = cast(dict, await resp.json())
-        if res.get("errcode", 0) != 0:
+        if (errcode := res.get("errcode", 0)) != 0:
             self._debug(logger, lock_id, "[%s] API returned: %s", log_id, res)
-            raise RequestFailed(f"API returned: {res}", errcode=res["errcode"])
+            error = AuthFailed if errcode in AUTH_ERRCODES else RequestFailed
+            raise error(f"API returned: {res}", errcode=errcode)
 
         return cast(dict, await resp.json())
 
@@ -300,6 +344,8 @@ class TTLockApi:
         try:
             res = await self.get("doorSensor/query", lockId=lock_id)
             return Sensor.model_validate(res)
+        except AuthFailed:
+            raise
         except RequestFailed:
             # Janky but the API doesn't return different errors if the sensor is missing or there's some other problem
             return None

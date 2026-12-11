@@ -13,7 +13,7 @@ from pytest_homeassistant.common import (
 from pytest_homeassistant.test_util.aiohttp import AiohttpClientMocker
 
 from custom_components.ttlock import async_remove_config_entry_device
-from custom_components.ttlock.api import RequestFailed
+from custom_components.ttlock.api import AuthFailed, RequestFailed, TTLockApi
 from custom_components.ttlock.capture import LockTrafficCapture
 from custom_components.ttlock.const import (
     CONF_BLUETOOTH_ENABLED,
@@ -31,7 +31,7 @@ from homeassistant.components.application_credentials import (
     ClientCredential,
     async_import_client_credential,
 )
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntryState
 from homeassistant.const import CONF_WEBHOOK_ID, EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
@@ -635,21 +635,81 @@ async def test_setup_recovers_once_cloud_is_reachable(
     assert len(hass.data[DOMAIN][config_entry.entry_id][TT_LOCKS]) == 1
 
 
+def _reauth_started(hass: HomeAssistant, entry: MockConfigEntry) -> bool:
+    return any(entry.async_get_active_flows(hass, {SOURCE_REAUTH}))
+
+
 @pytest.mark.parametrize("errcode", [10003, 10004, 10011])
-async def test_auth_errcode_from_get_locks_is_a_setup_error(
-    hass, config_entry, mock_api_responses, errcode
+async def test_auth_errcode_from_get_locks_starts_reauth(
+    hass, config_entry, aioclient_mock: AiohttpClientMocker, errcode
 ):
-    """Invalid/revoked credentials won't fix themselves on retry. There's no
-    reauth flow to hand them to, so these stay a hard setup error.
+    """A token TTLock rejects won't fix itself on retry - e.g. one already
+    poisoned by a rejected refresh before #391 - so ask the user to log in.
     """
-    mock_api_responses("default")
-    with patch(
-        "custom_components.ttlock.api.TTLockApi.get_locks",
-        side_effect=RequestFailed("API returned: token invalid", errcode=errcode),
-    ):
-        await _setup_entry(hass, config_entry)
+    aioclient_mock.post(
+        "https://euapi.ttlock.com/v3/key/list",
+        json={"errcode": errcode, "errmsg": "token invalid"},
+    )
+
+    await _setup_entry(hass, config_entry)
 
     assert config_entry.state is ConfigEntryState.SETUP_ERROR
+    assert _reauth_started(hass, config_entry)
+
+
+async def test_http_client_error_from_get_locks_is_a_setup_error(
+    hass, config_entry, aioclient_mock: AiohttpClientMocker
+):
+    """A 4xx from the API itself won't fix itself on retry."""
+    aioclient_mock.post("https://euapi.ttlock.com/v3/key/list", status=403)
+
+    await _setup_entry(hass, config_entry)
+
+    assert config_entry.state is ConfigEntryState.SETUP_ERROR
+
+
+async def test_auth_errcode_from_gateways_starts_reauth(
+    hass, config_entry, mock_api_responses, monkeypatch
+):
+    """The gateway coordinator must not wrap a dead token in UpdateFailed."""
+    mock_api_responses("default")
+
+    async def get_gateways_rejected(self: TTLockApi):
+        raise AuthFailed("API returned: token invalid", errcode=10004)
+
+    monkeypatch.setattr(TTLockApi, "get_gateways", get_gateways_rejected)
+
+    await _setup_entry(hass, config_entry)
+
+    assert config_entry.state is ConfigEntryState.SETUP_ERROR
+    assert _reauth_started(hass, config_entry)
+
+
+async def test_auth_errcode_while_polling_starts_reauth_and_stops_polling(
+    hass, component_setup, config_entry, mock_api_responses, monkeypatch
+):
+    """A lock state read rejected for the token is not a flaky read to ride out."""
+    mock_api_responses("default")
+    await component_setup()
+    calls = 0
+
+    async def get_lock_state_rejected(self: TTLockApi, lock_id: int):
+        nonlocal calls
+        calls += 1
+        raise AuthFailed("API returned: token invalid", errcode=10004)
+
+    monkeypatch.setattr(TTLockApi, "get_lock_state", get_lock_state_rejected)
+
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=31))
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert calls == 1
+    assert _reauth_started(hass, config_entry)
+
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(hours=2))
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert calls == 1
 
 
 def _entry_with_expired_token() -> MockConfigEntry:
@@ -703,3 +763,84 @@ async def test_rejected_token_refresh_is_a_setup_error(
     await _setup_entry(hass, entry)
 
     assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert _reauth_started(hass, entry)
+
+
+@pytest.mark.parametrize("errcode", [10004, 10011])
+async def test_refresh_rejected_by_errcode_is_not_stored_and_starts_reauth(
+    hass, aioclient_mock: AiohttpClientMocker, errcode
+):
+    """TTLock rejects a refresh with HTTP 200 and an errcode body (#391).
+
+    Merged into the token, that body kept the dead access_token and got a
+    fresh expires_at, so the entry ran on a dead token with no reauth prompt.
+    """
+    aioclient_mock.post(
+        TOKEN_URL, json={"errcode": errcode, "errmsg": "invalid refresh_token"}
+    )
+    entry = _entry_with_expired_token()
+    stale_token = dict(entry.data["token"])
+
+    await _setup_entry(hass, entry)
+
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert entry.data["token"] == stale_token
+    assert _reauth_started(hass, entry)
+
+
+async def test_refresh_rejected_by_transient_errcode_retries_setup(
+    hass, aioclient_mock: AiohttpClientMocker
+):
+    """A non-credential errcode (90000 internal error) on refresh is a retry."""
+    aioclient_mock.post(TOKEN_URL, json={"errcode": 90000, "errmsg": "internal"})
+    entry = _entry_with_expired_token()
+    stale_token = dict(entry.data["token"])
+
+    await _setup_entry(hass, entry)
+
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert entry.data["token"] == stale_token
+    assert not _reauth_started(hass, entry)
+
+
+async def test_refresh_rejected_while_running_starts_reauth_and_stops_polling(
+    hass,
+    component_setup,
+    config_entry,
+    mock_api_responses,
+    aioclient_mock: AiohttpClientMocker,
+    monkeypatch,
+):
+    """A coordinator hitting a rejected refresh must stop polling, not resend
+    the dead refresh token every interval until the user re-authenticates.
+    """
+    mock_api_responses("default")
+    await component_setup()
+    aioclient_mock.post(
+        TOKEN_URL, json={"errcode": 10011, "errmsg": "invalid refresh_token"}
+    )
+
+    async def get_lock_state_needing_token(self: TTLockApi, lock_id: int):
+        await self.async_get_access_token()
+        raise AssertionError("the rejected refresh must stop the read")
+
+    monkeypatch.setattr(TTLockApi, "get_lock_state", get_lock_state_needing_token)
+    hass.config_entries.async_update_entry(
+        config_entry,
+        data={
+            **config_entry.data,
+            "token": {**config_entry.data["token"], "expires_at": time() - 1000},
+        },
+    )
+
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=31))
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert aioclient_mock.call_count == 1
+    assert "errcode" not in config_entry.data["token"]
+    assert _reauth_started(hass, config_entry)
+
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(hours=2))
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert aioclient_mock.call_count == 1

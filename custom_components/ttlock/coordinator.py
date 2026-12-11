@@ -22,6 +22,7 @@ from typing import TypeGuard
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import DeviceInfo, Entity
@@ -687,6 +688,9 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
                         SensorState.closed,
                     ):
                         new_data.sensor.opened = state.opened == SensorState.opened
+                except ConfigEntryAuthFailed:
+                    # A dead token isn't a flaky read - never tolerate it.
+                    raise
                 except Exception as err:
                     if not self._state_ever_read:
                         # no read has ever landed: tolerate the failure so
@@ -726,6 +730,11 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
                     self._gateways_last_fetched = now
             else:
                 new_data.gateways = []
+        except ConfigEntryAuthFailed:
+            # A dead token or rejected refresh: HA's coordinator starts reauth
+            # and stops polling. Wrapped in UpdateFailed it would keep sending
+            # the dead token every interval until the entry was re-added (#391).
+            raise
         except Exception as err:
             raise UpdateFailed(err) from err
         else:
@@ -1100,6 +1109,8 @@ class GatewaysUpdateCoordinator(DataUpdateCoordinator[dict[int, Gateway]]):
         try:
             gateways = await self.api.get_gateways()
             return {gateway.id: gateway for gateway in gateways}
+        except ConfigEntryAuthFailed:
+            raise
         except Exception as err:
             raise UpdateFailed(err) from err
 
