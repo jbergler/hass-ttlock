@@ -8,6 +8,7 @@ import pytest
 from pytest_homeassistant.test_util.aiohttp import AiohttpClientMocker
 
 from custom_components.ttlock.api import (
+    AuthFailed,
     RequestFailed,
     TTLockApi,
     TTLockAuthImplementation,
@@ -26,6 +27,7 @@ from homeassistant.components.application_credentials import (
     ClientCredential,
 )
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import OAuth2TokenRequestConnectionError
 
 from .const import BASIC_LOCK_DETAILS, PASSAGE_MODE_6_TO_6_7_DAYS
 
@@ -119,17 +121,24 @@ class TestGetAndPost:
         with pytest.raises(ClientResponseError):
             await ttlock_api.get("lock/detail", lockId=1)
 
+    @pytest.mark.parametrize(
+        ("errcode", "auth_failed"), [(10003, True), (10004, True), (90000, False)]
+    )
     async def test_parse_resp_raises_request_failed_on_errcode(
-        self, ttlock_api: TTLockApi, mocker: AiohttpClientMocker
+        self,
+        ttlock_api: TTLockApi,
+        mocker: AiohttpClientMocker,
+        errcode: int,
+        auth_failed: bool,
     ):
-        mocker.get(
-            f"{BASE}lock/detail", json={"errcode": 10003, "errmsg": "lock not found"}
-        )
+        """Only credential errcodes become AuthFailed, which triggers reauth."""
+        mocker.get(f"{BASE}lock/detail", json={"errcode": errcode, "errmsg": "nope"})
 
         with pytest.raises(RequestFailed) as excinfo:
             await ttlock_api.get("lock/detail", lockId=1)
 
-        assert excinfo.value.errcode == 10003
+        assert excinfo.value.errcode == errcode
+        assert isinstance(excinfo.value, AuthFailed) is auth_failed
 
     async def test_region_selects_api_base_host(
         self, mock_oauth_session, mocker: AiohttpClientMocker
@@ -799,6 +808,23 @@ class TestTTLockAuthImplementation:
 
         assert result == external_data
         assert result is not external_data
+
+    async def test_async_refresh_token_without_access_token_is_not_merged(
+        self, implementation: TTLockAuthImplementation
+    ):
+        """No errcode but no token either: merging would keep the dead one."""
+        with (
+            patch.object(
+                implementation,
+                "_token_request",
+                new_callable=AsyncMock,
+                return_value={"expires_in": 7776000},
+            ),
+            pytest.raises(OAuth2TokenRequestConnectionError),
+        ):
+            await implementation._async_refresh_token(
+                {"refresh_token": "old", "access_token": "dead", "expires_in": 60}
+            )
 
 
 # The tests below exercise the card/fingerprint method bodies with only the

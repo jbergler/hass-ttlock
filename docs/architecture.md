@@ -21,6 +21,15 @@ State reaches HA three ways, merged by `LockUpdateCoordinator`:
 
 **Don't** collapse the webhook path in favour of "just poll faster." **Don't** speed up polling to refresh the one value BLE already gives for free — a poll fetches more than lock state.
 
+## Auth failures
+
+TTLock answers a rejected call — including a rejected token refresh — with HTTP 200 and an `errcode`. Credential errcodes (`const.AUTH_ERRCODES`) must end in HA's reauth flow, never in a retry or a merged token:
+
+- `TTLockAuthImplementation._async_refresh_token` raises `OAuth2TokenRequestReauthError` (credential errcode) or `OAuth2TokenRequestTransientError` (any other) instead of merging the error body into the stored token.
+- `TTLockApi._parse_resp` raises `AuthFailed` (a `RequestFailed` that is also a `ConfigEntryAuthFailed`) for credential errcodes on any other call.
+- Setup and both coordinators let `ConfigEntryAuthFailed` through un-wrapped, so HA starts reauth and the coordinator stops polling with the dead token. **Don't** add a catch-all that swallows it.
+- `config_flow.py`'s reauth reuses the entry's own developer app and region and only replaces the token; it aborts if the login belongs to a different TTLock account (`uid`).
+
 ## File map
 
 - `api.py` — `TTLockApi`, the TTLock cloud REST client, plus the OAuth2 implementation classes.

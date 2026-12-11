@@ -32,6 +32,13 @@ REGIONS: dict[str, dict[str, str]] = {
     },
 }
 
+# TTLock errcodes (docs/ttlock-cloud-api/errorCode.md) meaning the account's
+# credentials themselves are bad - retrying won't fix these, so they ask the
+# user to re-authenticate instead. Every other errcode (90000 internal server
+# error, 30006 rate limit, 80000 clock skew right after boot, ...) is treated
+# as transient.
+AUTH_ERRCODES = frozenset({10000, 10001, 10003, 10004, 10007, 10011})
+
 # Polling cadence, tunable via the options flow (see config_flow.py).
 # The fast tier re-verifies lock state (locked/opened) every poll; the slow
 # tier refreshes rarely-changing detail (battery, name, autolock/sound config,

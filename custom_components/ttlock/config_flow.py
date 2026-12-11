@@ -1,5 +1,6 @@
 """Config flow for TTLock."""
 
+from collections.abc import Mapping
 import logging
 import secrets
 from typing import Any
@@ -8,12 +9,14 @@ import probatio as vol
 
 from homeassistant.components import webhook
 from homeassistant.config_entries import (
+    SOURCE_REAUTH,
     ConfigEntry,
     ConfigFlowResult,
     OptionsFlow,
 )
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME, CONF_WEBHOOK_ID
 from homeassistant.core import callback
+from homeassistant.exceptions import UnknownImplementationError
 from homeassistant.helpers import config_entry_oauth2_flow
 from homeassistant.helpers.selector import (
     BooleanSelector,
@@ -53,6 +56,34 @@ class TTLockAuthFlowHandler(
         """Return logger."""
         return logging.getLogger(__name__)
 
+    async def async_step_reauth(
+        self, entry_data: Mapping[str, Any]
+    ) -> ConfigFlowResult:
+        """Start re-authentication after TTLock rejected the stored token."""
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Confirm, then log in again with the entry's own developer app and region.
+
+        Both stay fixed: the webhook group is keyed by the developer app's
+        client_id (see webhook.py), and the region is baked into the entry.
+        """
+        if user_input is None:
+            return self.async_show_form(step_id="reauth_confirm")
+        entry = self._get_reauth_entry()
+        try:
+            self.flow_impl = (
+                await config_entry_oauth2_flow.async_get_config_entry_implementation(
+                    self.hass, entry
+                )
+            )
+        except UnknownImplementationError:
+            return self.async_abort(reason="missing_configuration")
+        self._region = entry.data.get(CONF_REGION, DEFAULT_REGION)
+        return await self.async_step_auth()
+
     async def async_step_auth(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
@@ -60,7 +91,7 @@ class TTLockAuthFlowHandler(
         # Flow has been triggered by external data
         errors = {}
         if user_input is not None:
-            self._region = user_input[CONF_REGION]
+            self._region = user_input.get(CONF_REGION, self._region)
             # TTLock runs separate per-region clouds; point the OAuth token
             # request at the chosen region before logging in. The runtime
             # implementation is rebuilt from entry.data[CONF_REGION] on setup
@@ -76,22 +107,19 @@ class TTLockAuthFlowHandler(
                 self.external_data = session
                 return await self.async_step_creation()
 
+        schema: dict[Any, Any] = {}
+        if self.source != SOURCE_REAUTH:
+            schema[vol.Required(CONF_REGION, default=self._region)] = SelectSelector(
+                SelectSelectorConfig(
+                    options=list(REGIONS),
+                    mode=SelectSelectorMode.DROPDOWN,
+                    translation_key="region",
+                )
+            )
+        schema[vol.Required(CONF_USERNAME)] = str
+        schema[vol.Required(CONF_PASSWORD)] = str
         return self.async_show_form(
-            step_id="auth",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(CONF_REGION, default=self._region): SelectSelector(
-                        SelectSelectorConfig(
-                            options=list(REGIONS),
-                            mode=SelectSelectorMode.DROPDOWN,
-                            translation_key="region",
-                        )
-                    ),
-                    vol.Required(CONF_USERNAME): str,
-                    vol.Required(CONF_PASSWORD): str,
-                }
-            ),
-            errors=errors,
+            step_id="auth", data_schema=vol.Schema(schema), errors=errors
         )
 
     async def async_oauth_create_entry(self, data: dict[str, Any]) -> ConfigFlowResult:
@@ -103,7 +131,20 @@ class TTLockAuthFlowHandler(
         _resolve_group_webhook_id would reconcile it anyway, and showing the
         canonical URL here means the user doesn't paste a soon-to-be-replaced
         guess into the TTLock console.
+
+        Reauth only swaps the token: the webhook is already registered.
         """
+        if self.source == SOURCE_REAUTH:
+            entry = self._get_reauth_entry()
+            # TTLock entries have no unique_id, so match on the account uid
+            # the password grant returns - logging in as someone else would
+            # silently swap every lock under this entry.
+            old_uid = entry.data["token"].get("uid")
+            if old_uid is not None and data["token"].get("uid") != old_uid:
+                return self.async_abort(reason="wrong_account")
+            return self.async_update_reload_and_abort(
+                entry, data_updates={"token": data["token"]}
+            )
         data[CONF_REGION] = self._region
         auth_impl = self.flow_impl.domain
         data[CONF_WEBHOOK_ID] = (

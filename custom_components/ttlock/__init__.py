@@ -11,7 +11,11 @@ from aiohttp import ClientError, ClientResponseError
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_WEBHOOK_ID, Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    ConfigEntryNotReady,
+    OAuth2TokenRequestBaseError,
+)
 from homeassistant.helpers import aiohttp_client, config_entry_oauth2_flow
 from homeassistant.helpers.device_registry import DeviceEntry
 
@@ -54,14 +58,8 @@ _STORE_KEY = "_lock_state_store"
 # so _reload_on_options_update can ignore non-options entry updates.
 _OPTIONS_KEY = "_options_snapshot"
 
-# TTLock errcodes (docs/ttlock-cloud-api/errorCode.md) meaning the account's
-# credentials themselves are bad - retrying setup won't fix these, so they stay
-# a hard setup error. Every other errcode (90000 internal server error, 30006
-# rate limit, 80000 clock skew right after boot, ...) is treated as transient.
-_AUTH_ERRCODES = frozenset({10000, 10001, 10003, 10004, 10007, 10011})
-
-# HTTP statuses worth retrying; other 4xx (eg. a 400/401 from a rejected
-# token refresh) mean the credentials need fixing, not that the cloud is down.
+# HTTP statuses worth retrying; other 4xx mean the credentials need fixing,
+# not that the cloud is down.
 _TRANSIENT_HTTP_STATUSES = frozenset({408, 429})
 
 _LOGGER = logging.getLogger(__name__)
@@ -74,8 +72,6 @@ def _not_ready_reason(err: ClientError | TimeoutError | RequestFailed) -> str | 
     aiohttp's messages embed the request URL, accessToken and clientId included.
     """
     if isinstance(err, RequestFailed):
-        if err.errcode in _AUTH_ERRCODES:
-            return None
         return f"TTLock cloud returned error {err.errcode}"
     if isinstance(err, ClientResponseError):
         if err.status < 500 and err.status not in _TRANSIENT_HTTP_STATUSES:
@@ -143,6 +139,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # power outage) it has to end in a retry, not a permanent setup error.
     try:
         summaries = await client.get_locks()
+    except (ConfigEntryAuthFailed, OAuth2TokenRequestBaseError):
+        # Already classified: api.AuthFailed and a rejected token refresh start
+        # reauth, any other token refresh failure retries setup.
+        raise
     except (ClientError, TimeoutError, RequestFailed) as err:
         if (reason := _not_ready_reason(err)) is None:
             raise
