@@ -25,6 +25,7 @@ from aiohttp.web import Request
 from multidict import MultiDictProxy
 
 from homeassistant.components import webhook
+from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.components.webhook import (
     async_register as webhook_register,
     async_unregister as webhook_unregister,
@@ -46,6 +47,7 @@ from .const import (
     CONF_WEBHOOK_URL,
     DOMAIN,
     SIGNAL_NEW_DATA,
+    TO_REDACT,
     get_device_logger,
 )
 from .models import WebhookEvent
@@ -407,9 +409,17 @@ class WebhookHandler:
                     for record in records:
                         try:
                             event = WebhookEvent.model_validate(record)
-                        except ValueError:
-                            # We don't know all event types.
-                            logger.warning("Ignoring unknown event type: %s", record)
+                        except (OSError, OverflowError, TypeError, ValueError):
+                            # We don't know all event types, and a time out of
+                            # range is an OSError or OverflowError. A warning
+                            # shows by default, and a record can hold the
+                            # passcode typed at the lock.
+                            logger.warning(
+                                "Ignoring unknown event type: %s",
+                                async_redact_data(record, TO_REDACT)
+                                if isinstance(record, dict)
+                                else type(record).__name__,
+                            )
                             continue
                         async_dispatcher_send(hass, SIGNAL_NEW_DATA, event)
                         success = True
