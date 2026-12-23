@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import timedelta
+import logging
 from types import MappingProxyType
 from unittest.mock import AsyncMock, Mock, PropertyMock
 
@@ -1509,6 +1510,44 @@ class TestLockUpdateCoordinator:
             assert coordinator.data.locked is False
             assert coordinator.data.last_user == "test"
             assert coordinator.data.last_reason == "unlock by IC card"
+
+        @pytest.mark.parametrize(
+            ("record_type", "username", "shown"),
+            [
+                (4, "135790", "Unknown"),
+                (34, "1357", "Unknown"),
+                (4, "135790246", "Unknown"),
+                (4, "1357902468", "1357902468"),
+                (4, "Cleaner", "Cleaner"),
+                (4, "Room 12", "Room 12"),
+                (4, "101", "101"),
+                (1, "135790246", "135790246"),
+            ],
+        )
+        async def test_a_passcode_is_not_shown_as_the_operator(
+            self, coordinator, mock_api_responses, caplog, record_type, username, shown
+        ):
+            """The cloud can send the passcode typed as the username.
+
+            Other names stay, digits or not.
+            """
+            caplog.set_level(logging.DEBUG)
+            mock_api_responses("default")
+            await coordinator.async_refresh()
+            coordinator.data.auto_lock_seconds = -1
+
+            coordinator._process_webhook_data(
+                WebhookEvent.model_validate(
+                    {
+                        **WEBHOOK_UNLOCK_10AM_UTC,
+                        "recordType": record_type,
+                        "username": username,
+                    }
+                )
+            )
+
+            assert coordinator.data.last_user == shown
+            assert (username in caplog.text) is (username == shown)
 
         async def test_auto_lock_works(
             self,

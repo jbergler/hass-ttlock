@@ -4,7 +4,13 @@ from datetime import datetime
 from enum import Enum, IntEnum, IntFlag, auto
 from typing import Any, ClassVar, NamedTuple
 
-from pydantic import BaseModel, Field, GetCoreSchemaHandler, field_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    GetCoreSchemaHandler,
+    ValidationInfo,
+    field_validator,
+)
 from pydantic_core import core_schema
 
 from homeassistant.util import dt as dt_util
@@ -590,6 +596,11 @@ class Event:
         """A description of the event."""
         return self._info.description
 
+    @property
+    def is_passcode(self) -> bool:
+        """Whether someone used a passcode."""
+        return self._value_ in (4, 34)
+
     @classmethod
     def __get_pydantic_core_schema__(cls, source_type, handler: GetCoreSchemaHandler):
         """Return pydantic core schema."""
@@ -611,6 +622,15 @@ class Event:
         return f"Event({self._info})"
 
 
+# The operator shown when the one who used the lock has no name.
+UNKNOWN_OPERATOR = "Unknown"
+
+
+def looks_like_passcode(name: str) -> bool:
+    """Whether a name is only digits, as many as a passcode has (4 to 9)."""
+    return name.isdecimal() and 4 <= len(name) <= 9
+
+
 class WebhookEvent(BaseModel):
     """Event from the API (via webhook)."""
 
@@ -624,6 +644,20 @@ class WebhookEvent(BaseModel):
     success: bool
 
     # keyboardPwd - ignore for now
+
+    @field_validator("user")
+    @classmethod
+    def _hide_passcode(cls, user: str | None, info: ValidationInfo) -> str | None:
+        """Drop a passcode the cloud sent as the name of the one who typed it."""
+        event = info.data.get("event")
+        if (
+            user
+            and event is not None
+            and event.is_passcode
+            and looks_like_passcode(user)
+        ):
+            return UNKNOWN_OPERATOR
+        return user
 
     @property
     def state(self) -> LockState:

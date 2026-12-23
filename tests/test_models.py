@@ -15,7 +15,10 @@ from custom_components.ttlock.models import (
     OnOff,
     PassageModeConfig,
     Passcode,
+    WebhookEvent,
 )
+
+from .const import WEBHOOK_UNLOCK_10AM_UTC
 
 
 class TestEpochMs:
@@ -440,3 +443,11 @@ class TestLockSummaryAccess:
         assert self._summary(keyStatus="110405").is_frozen is True
         assert self._summary(keyStatus="110401").is_frozen is False
         assert self._summary().is_frozen is False
+
+
+def test_a_passcode_record_can_have_no_username():
+    event = WebhookEvent.model_validate(
+        {**WEBHOOK_UNLOCK_10AM_UTC, "recordType": 4, "username": None}
+    )
+
+    assert event.user is None
