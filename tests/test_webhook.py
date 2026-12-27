@@ -127,6 +127,70 @@ class TestHandleWebhook:
         assert len(received) == 1
         assert received[0].event.description == "unlock by IC card"
 
+    async def test_unknown_record_type_is_logged_without_its_secrets(
+        self, hass: HomeAssistant, handler: WebhookHandler, caplog
+    ):
+        """The warning is on by default, and a record can hold a typed passcode."""
+        record = {
+            **WEBHOOK_UNLOCK_10AM_UTC,
+            "recordType": 92,
+            "keyboardPwd": "135790",
+            "username": "Front Door User",
+        }
+        request = _request(MultiDict({"records": json.dumps([record])}))
+        await handler.handle_webhook(hass, "wh-id", request)
+        await hass.async_block_till_done()
+
+        warnings = [
+            r.getMessage()
+            for r in caplog.records
+            if r.levelname == "WARNING"
+            and r.name.startswith("custom_components.ttlock")
+        ]
+        assert len(warnings) == 1
+        assert "Ignoring unknown event type" in warnings[0]
+        assert "'recordType': 92" in warnings[0]
+        assert "135790" not in warnings[0]
+        assert "Front Door User" not in warnings[0]
+
+    async def test_entry_that_is_not_a_record_is_logged_by_type_only(
+        self, hass: HomeAssistant, handler: WebhookHandler, caplog
+    ):
+        """There are no keys to redact by, so only its type is named."""
+        request = _request(MultiDict({"records": json.dumps(["135790"])}))
+        await handler.handle_webhook(hass, "wh-id", request)
+        await hass.async_block_till_done()
+
+        warnings = [
+            r.getMessage()
+            for r in caplog.records
+            if r.levelname == "WARNING"
+            and r.name.startswith("custom_components.ttlock")
+        ]
+        assert warnings == ["Ignoring unknown event type: str"]
+
+    @pytest.mark.parametrize(
+        "bad",
+        [{"recordType": "92"}, {"lockDate": 10**30}, {"lockDate": 10**20}],
+        ids=["type-not-an-int", "date-overflow", "date-out-of-range"],
+    )
+    async def test_malformed_record_does_not_drop_the_rest(
+        self, hass: HomeAssistant, handler: WebhookHandler, bad: dict
+    ):
+        """These raise TypeError, OverflowError and OSError, not ValueError."""
+        received = []
+        async_dispatcher_connect(hass, SIGNAL_NEW_DATA, received.append)
+
+        malformed = {**WEBHOOK_LOCK_10AM_UTC, **bad}
+        request = _request(
+            MultiDict({"records": json.dumps([malformed, WEBHOOK_UNLOCK_10AM_UTC])})
+        )
+        await handler.handle_webhook(hass, "wh-id", request)
+        await hass.async_block_till_done()
+
+        assert len(received) == 1
+        assert received[0].event.description == "unlock by IC card"
+
     async def test_ignores_malformed_json(
         self, hass: HomeAssistant, handler: WebhookHandler
     ):
