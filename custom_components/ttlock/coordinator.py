@@ -55,6 +55,7 @@ from .const import (
 )
 from .models import (
     AccessLevel,
+    Action,
     Features,
     Gateway,
     GatewayLink,
@@ -316,6 +317,9 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
         # The pending "assume auto-locked" timer started by the last unlock, if
         # any - kept so a newer unlock (or unload) can cancel it.
         self._auto_lock_task: asyncio.Task | None = None
+
+        # When the newest report about the bolt and about the door was made.
+        self._newest_report: dict[str, float] = {}
 
         # Slow-tier cadence and its per-call "last fetched" gates. Only lock
         # state is re-verified every poll; detail/passage/gateway fetches run
@@ -863,6 +867,10 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
         if not self.data:
             return
 
+        if self._is_late_report(event):
+            _LOGGER.debug("Lock %s: late report, not applied", self.lock_id)
+            return
+
         new_data = deepcopy(self.data)
         new_data.battery_level = event.battery_level
 
@@ -889,6 +897,33 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
                 # known state. A pending auto-lock timer still covers the
                 # unlocked case, and the next poll or lock event corrects it.
         self.async_set_updated_data(new_data)
+
+    def _is_late_report(self, event: WebhookEvent) -> bool:
+        """Whether a "locked" or "closed" is older than the last report of that part.
+
+        A late "unlocked" or "open" still counts: after the lock's clock was
+        set back it is current, and a wrong "locked" is the worse mistake.
+        A report that isn't late is noted as the newest of its part.
+        """
+        action = event.event.action
+        if action in (Action.lock, Action.unlock):
+            part = "bolt"
+        elif action in (Action.close, Action.open):
+            part = "door"
+        else:
+            return False
+
+        # Timestamps, because local datetimes compare by wall clock, which
+        # repeats an hour when daylight saving ends. The cap (five minutes after
+        # the upload) keeps one report from a clock far ahead from making every
+        # later one look late. More than a month back is a clock that was reset,
+        # and the order starts again.
+        made = min(event.lock_ts.timestamp(), event.server_ts.timestamp() + 300)
+        newest = self._newest_report.get(part)
+        if newest is not None and newest - 30 * 86400 < made < newest:
+            return action in (Action.lock, Action.close)
+        self._newest_report[part] = made
+        return False
 
     @callback
     def _cancel_auto_lock(self) -> None:
