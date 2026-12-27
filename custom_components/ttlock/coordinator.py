@@ -258,7 +258,7 @@ def _update_failed(err: Exception) -> UpdateFailed:
     status is kept (as _not_ready_reason does for setup).
     """
     if isinstance(err, ClientResponseError):
-        return UpdateFailed(f"TTLock cloud returned HTTP {err.status}")
+        return UpdateFailed(f"TTLock cloud returned HTTP {err.status}: {err.message}")
     return UpdateFailed(err)
 
 
