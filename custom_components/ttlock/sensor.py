@@ -23,6 +23,7 @@ from homeassistant.helpers.restore_state import RestoreEntity
 
 from .coordinator import async_add_when_sensor_present, lock_coordinators
 from .entity import BaseLockEntity
+from .models import UNKNOWN_OPERATOR, looks_like_passcode
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -80,7 +81,7 @@ class LockOperator(BaseLockEntity, RestoreEntity, SensorEntity):
         if self.coordinator.data.last_user:
             self._attr_native_value = self.coordinator.data.last_user
         elif not self._attr_native_value:
-            self._attr_native_value = "Unknown"
+            self._attr_native_value = UNKNOWN_OPERATOR
 
     async def async_added_to_hass(self) -> None:
         """Restore on startup since we don't have event history."""
@@ -90,7 +91,12 @@ class LockOperator(BaseLockEntity, RestoreEntity, SensorEntity):
         if not last_state or last_state.state == STATE_UNAVAILABLE:
             return
 
-        self._attr_native_value = last_state.state
+        # The record type isn't saved, so any such value may be a passcode.
+        self._attr_native_value = (
+            UNKNOWN_OPERATOR
+            if looks_like_passcode(last_state.state)
+            else last_state.state
+        )
 
 
 class LockTrigger(BaseLockEntity, RestoreEntity, SensorEntity):

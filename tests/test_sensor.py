@@ -7,9 +7,13 @@ refresh, which __init__.py runs in the background after platforms are set up
 confirms presence, not decided up front.
 """
 
+import pytest
+from pytest_homeassistant.common import mock_restore_cache
+
 from custom_components.ttlock.const import CONF_BLUETOOTH_ENABLED, DOMAIN, TT_LOCKS
 from custom_components.ttlock.models import GatewayLink, LockSummary
 from custom_components.ttlock.sensor import LockBleSignal
+from homeassistant.core import State
 from homeassistant.helpers import entity_registry as er
 
 from .const import MOCK_LOCK_MAC
@@ -220,3 +224,20 @@ async def test_bluetooth_signal_entity_reports_locally_heard_rssi(
 async def test_bluetooth_signal_entity_has_no_attributes_when_never_heard(coordinator):
     """A lock we've never heard exposes no source/last_seen to report."""
     assert LockBleSignal(coordinator).extra_state_attributes is None
+
+
+@pytest.mark.parametrize(
+    ("saved", "shown"), [("135790", "Unknown"), ("Cleaner", "Cleaner")]
+)
+async def test_a_passcode_saved_as_the_last_operator_is_not_restored(
+    hass, component_setup, mock_api_responses, saved, shown
+):
+    """Older versions could save one."""
+    mock_api_responses("default")
+    entity_id = "sensor.front_door_last_operator"
+    mock_restore_cache(hass, [State(entity_id, saved)])
+    await component_setup()
+
+    state = hass.states.get(entity_id)
+    assert state is not None
+    assert state.state == shown
