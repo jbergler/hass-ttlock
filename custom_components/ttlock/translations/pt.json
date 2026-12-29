@@ -17,13 +17,82 @@
         "title": "Login no TTLock",
         "description": "Forneça os detalhes de login que usa para fazer login no aplicativo TTLock ao configurar seus bloqueios",
         "data": {
+          "region": "Região",
           "password": "Senha",
           "username": "Nome de utilizador"
+        },
+        "data_description": {
+          "region": "A nuvem TTLock onde a sua conta e a aplicação de programador estão registadas. UE / Internacional abrange todos os locais exceto a China continental."
         }
+      },
+      "webhook": {
+        "title": "Registe o URL do webhook TTLock",
+        "description": "A TTLock só envia atualizações depois de este URL de webhook estar registado na sua aplicação de programador:\n\n`{webhook_url}`\n\nAbra a [consola TTLock]({console_url}), cole-o como URL de retorno e submeta. Consulte [a documentação de configuração]({docs_url}) para mais informações. Pode voltar a ver este URL mais tarde no ecrã Configurar da integração. Até estar registado, as fechaduras continuam sincronizadas através da consulta regular da integração."
       },
       "pick_implementation": {
         "title": "Escolha o método de autenticação"
       }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Consulta e Bluetooth",
+        "description": "Com que frequência a integração consulta a nuvem TTLock e se também lê as fechaduras por Bluetooth. As fechaduras são atualizadas quase em tempo real através de webhooks, por isso os intervalos podem ficar altos para manter as contas com várias fechaduras abaixo do limite de pedidos à API do plano gratuito da TTLock. Diminua o intervalo de consulta se os seus webhooks não forem fiáveis.\n\nURL do webhook TTLock desta conta:\n\n`{webhook_url}`",
+        "data": {
+          "poll_interval": "Intervalo de consulta",
+          "slow_poll_interval": "Intervalo de atualização dos detalhes",
+          "bluetooth_enabled": "Ler as fechaduras por Bluetooth"
+        },
+        "data_description": {
+          "poll_interval": "Com que frequência voltar a verificar se cada fechadura está trancada ou destrancada, em minutos.",
+          "slow_poll_interval": "Com que frequência atualizar os detalhes que mudam pouco (bateria, nome, configuração do trancamento automático e do modo de passagem, sinal do gateway), em horas.",
+          "bluetooth_enabled": "Ler o estado diretamente de uma fechadura ao alcance do Home Assistant, em vez de perguntar à nuvem TTLock. Desative para usar apenas a nuvem."
+        }
+      }
+    }
+  },
+  "selector": {
+    "region": {
+      "options": {
+        "eu": "UE / Internacional",
+        "cn": "China"
+      }
+    }
+  },
+  "issues": {
+    "no_webhook_url": {
+      "description": "Ocorreu um erro ao tentar gerar um URL de webhook. Confirme que tem um URL configurado em Definições > Sistema > Rede.",
+      "title": "Não foi possível gerar o URL do webhook."
+    },
+    "webhook_registration_failed": {
+      "description": "A integração não conseguiu configurar as atualizações por webhook. As fechaduras continuam a ser atualizadas através da consulta regular. Recarregue a integração para tentar configurar o webhook novamente.",
+      "title": "Não foi possível configurar as atualizações por webhook da TTLock"
+    },
+    "webhook_consolidation_ambiguous": {
+      "description": "Esta aplicação de programador TTLock tinha mais do que um URL de webhook guardado de antes de as fechaduras associadas poderem partilhar um só, e não era claro qual está realmente registado na TTLock. Escolhemos este automaticamente:\n\n{webhook_url}\n\nConfirme que corresponde ao que está registado na consola TTLock (veja a ligação abaixo) e atualize-o lá se não corresponder.",
+      "title": "Confirme o URL do webhook TTLock"
+    },
+    "webhook_setup": {
+      "description": "A TTLock só envia atualizações depois de este URL de webhook estar registado na sua aplicação de programador:\n\n`{webhook_url}`\n\nUse a ligação abaixo para abrir a consola TTLock ou consulte [a documentação de configuração]({docs_url}) para mais informações. Também pode ver este URL a qualquer momento no ecrã Configurar da integração. Até isto estar feito, as fechaduras continuam sincronizadas através da consulta regular da integração.",
+      "title": "Registe o URL do webhook TTLock"
+    }
+  },
+  "exceptions": {
+    "shared_lock_no_remote_unlock": {
+      "message": "Esta fechadura foi partilhada consigo e o proprietário não ativou o desbloqueio remoto para a sua ekey. Peça ao proprietário para ativar 'Desbloqueio remoto' na sua ekey ou use a fechadura com a aplicação TTLock junto à porta."
+    },
+    "shared_lock_admin_only": {
+      "message": "Esta ação só está disponível para o proprietário da fechadura. As seguintes fechaduras foram partilhadas consigo e não podem ser geridas aqui: {entities}."
+    },
+    "shared_lock_frozen": {
+      "message": "O proprietário congelou a sua ekey desta fechadura. Peça ao proprietário para a descongelar na aplicação TTLock antes de voltar a usar o desbloqueio remoto."
+    },
+    "shared_lock_expired": {
+      "message": "A sua ekey desta fechadura expirou. Peça ao proprietário para prolongar ou reenviar a ekey se ainda precisar de acesso."
+    },
+    "shared_lock_not_yet_valid": {
+      "message": "A sua ekey desta fechadura ainda não é válida. Fica ativa na hora de início configurada - o proprietário pode ver a hora exata na aplicação TTLock."
     }
   }
 }
