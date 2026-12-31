@@ -913,12 +913,12 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
         else:
             return False
 
-        # Timestamps, because local datetimes compare by wall clock, which
-        # repeats an hour when daylight saving ends. The cap (five minutes after
-        # the upload) keeps one report from a clock far ahead from making every
-        # later one look late. More than a month back is a clock that was reset,
-        # and the order starts again.
-        made = min(event.lock_ts.timestamp(), event.server_ts.timestamp() + 300)
+        # Only the lock's own clock is compared, so one that runs ahead or behind
+        # doesn't matter while it stays that way. Once set back, it hides
+        # "locked" and "closed" until it catches up; more than a month back, the
+        # order starts again. Timestamps, because local datetimes compare by wall
+        # clock, which repeats an hour when daylight saving ends.
+        made = event.lock_ts.timestamp()
         newest = self._newest_report.get(part)
         if newest is not None and newest - 30 * 86400 < made < newest:
             return action in (Action.lock, Action.close)

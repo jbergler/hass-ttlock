@@ -1978,13 +1978,14 @@ class TestLockUpdateCoordinator:
 
             assert coordinator.data.locked is True
 
-        async def test_a_clock_far_ahead_does_not_make_later_reports_late(
-            self, coordinator: LockUpdateCoordinator
+        @pytest.mark.parametrize(("days", "locked"), [(29, False), (31, True)])
+        async def test_a_clock_over_a_month_ahead_starts_a_new_order_once_set_right(
+            self, coordinator: LockUpdateCoordinator, days: int, locked: bool
         ):
             unlock = WebhookEvent.model_validate(WEBHOOK_UNLOCK_10AM_UTC)
             coordinator._process_webhook_data(
                 unlock.model_copy(
-                    update={"lock_ts": unlock.lock_ts + timedelta(days=365)}
+                    update={"lock_ts": unlock.lock_ts + timedelta(days=days)}
                 )
             )
             lock = WebhookEvent.model_validate(WEBHOOK_LOCK_10AM_UTC)
@@ -1998,7 +1999,7 @@ class TestLockUpdateCoordinator:
                 )
             )
 
-            assert coordinator.data.locked is True
+            assert coordinator.data.locked is locked
 
         async def test_the_repeated_hour_when_daylight_saving_ends(
             self, hass, coordinator: LockUpdateCoordinator
@@ -2042,18 +2043,39 @@ class TestLockUpdateCoordinator:
 
             assert coordinator.data.locked is True
 
-        @pytest.mark.parametrize(("seconds", "locked"), [(299, False), (300, True)])
-        async def test_a_clock_far_ahead_counts_as_five_minutes_ahead(
-            self, coordinator: LockUpdateCoordinator, seconds: int, locked: bool
+        async def test_a_clock_that_runs_ahead_still_shows_which_report_is_late(
+            self, coordinator: LockUpdateCoordinator
+        ):
+            ahead = timedelta(hours=1)
+            unlock = WebhookEvent.model_validate(WEBHOOK_UNLOCK_10AM_UTC)
+            coordinator._process_webhook_data(
+                unlock.model_copy(update={"lock_ts": unlock.lock_ts + ahead})
+            )
+            # made a minute before the unlock, uploaded ten minutes after it
+            lock = _minute_before(WEBHOOK_LOCK_10AM_UTC)
+            coordinator._process_webhook_data(
+                lock.model_copy(
+                    update={
+                        "lock_ts": lock.lock_ts + ahead,
+                        "server_ts": lock.server_ts + timedelta(minutes=10),
+                    }
+                )
+            )
+
+            assert coordinator.data.locked is False
+
+        @pytest.mark.parametrize(("minutes", "locked"), [(59, False), (60, True)])
+        async def test_a_clock_set_right_hides_locks_until_it_catches_up(
+            self, coordinator: LockUpdateCoordinator, minutes: int, locked: bool
         ):
             unlock = WebhookEvent.model_validate(WEBHOOK_UNLOCK_10AM_UTC)
             coordinator._process_webhook_data(
                 unlock.model_copy(
-                    update={"lock_ts": unlock.lock_ts + timedelta(days=365)}
+                    update={"lock_ts": unlock.lock_ts + timedelta(hours=1)}
                 )
             )
             lock = WebhookEvent.model_validate(WEBHOOK_LOCK_10AM_UTC)
-            later = timedelta(seconds=seconds)
+            later = timedelta(minutes=minutes)
             coordinator._process_webhook_data(
                 lock.model_copy(
                     update={
