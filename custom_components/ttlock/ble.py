@@ -30,7 +30,7 @@ from .ble_protocol import (
 )
 
 if TYPE_CHECKING:
-    from bleak import BleakClient
+    from bleak import BleakClient, BleakGATTCharacteristic
 
     from homeassistant.components.bluetooth import (
         BluetoothChange,
@@ -45,9 +45,8 @@ CONNECT_TIMEOUT = 15.0
 CONNECT_ATTEMPTS = 3
 RESPONSE_TIMEOUT = 10.0
 
-# Writes are split to the negotiated MTU minus the ATT write header.
-DEFAULT_MTU = 23
-_ATT_WRITE_OVERHEAD = 3
+# The ATT minimum MTU of 23 leaves 20 bytes of write-without-response payload.
+MIN_WRITE_SIZE = 20
 
 
 class BleError(Exception):
@@ -303,15 +302,22 @@ class LockSession:
     async def _write(self, payload: bytes) -> None:
         from bleak_retry_connector import BleakError  # noqa: PLC0415
 
-        mtu = getattr(self._client, "mtu_size", None) or DEFAULT_MTU
-        size = max(DEFAULT_MTU, mtu) - _ATT_WRITE_OVERHEAD
         try:
+            characteristic = self._write_characteristic()
+            size = max(MIN_WRITE_SIZE, characteristic.max_write_without_response_size)
             for offset in range(0, len(payload), size):
                 await self._client.write_gatt_char(
-                    WRITE_UUID, payload[offset : offset + size], response=False
+                    characteristic, payload[offset : offset + size], response=False
                 )
         except BleakError as err:
             raise BleConnectionError(f"Could not write to {self._name}: {err}") from err
+
+    def _write_characteristic(self) -> BleakGATTCharacteristic:
+        """The command characteristic, whose public write size avoids BlueZ's MTU warning."""
+        characteristic = self._client.services.get_characteristic(WRITE_UUID)
+        if characteristic is None:
+            raise BleConnectionError(f"{self._name} has no characteristic {WRITE_UUID}")
+        return characteristic
 
     @callback
     def _notification(self, _characteristic: object, data: bytearray) -> None:
