@@ -498,7 +498,9 @@ class TestLockSession:
 
         assert reply.data == bytes(range(40))
 
-    async def test_splits_a_long_command_to_the_mtu(self, session, speaking_lock):
+    async def test_splits_a_long_command_to_the_write_size(
+        self, session, speaking_lock
+    ):
         async with session as lock:
             await lock.execute(
                 Command.SEARCH_DEVICE_FEATURE, bytes(60), encrypted=False
@@ -507,25 +509,50 @@ class TestLockSession:
         assert len(speaking_lock.gatt.writes) > 1
         assert all(len(write) <= 20 for write in speaking_lock.gatt.writes)
 
-    async def test_uses_a_larger_negotiated_mtu(self, session, speaking_lock):
-        speaking_lock.gatt.mtu_size = 247
-
+    async def test_uses_a_larger_characteristic_write_size(
+        self, session, speaking_lock
+    ):
         async with session as lock:
+            speaking_lock.gatt.write_characteristic.max_write_without_response_size = (
+                244
+            )
             await lock.execute(
                 Command.SEARCH_DEVICE_FEATURE, bytes(60), encrypted=False
             )
 
         assert len(speaking_lock.gatt.writes) == 1
 
-    async def test_an_unknown_mtu_means_the_default(self, session, speaking_lock):
-        speaking_lock.gatt.mtu_size = None
-
+    async def test_uses_the_att_minimum_when_the_characteristic_reports_less(
+        self, session, speaking_lock
+    ):
         async with session as lock:
+            speaking_lock.gatt.write_characteristic.max_write_without_response_size = 0
             await lock.execute(
                 Command.SEARCH_DEVICE_FEATURE, bytes(60), encrypted=False
             )
 
+        assert len(speaking_lock.gatt.writes) > 1
         assert all(len(write) <= 20 for write in speaking_lock.gatt.writes)
+
+    async def test_a_missing_write_characteristic_is_a_connection_error(
+        self, session, speaking_lock
+    ):
+        speaking_lock.gatt.services.characteristics.clear()
+
+        async with session as lock:
+            with pytest.raises(BleConnectionError, match=LOCK_NAME):
+                await lock.execute(Command.SEARCH_DEVICE_FEATURE, encrypted=False)
+
+    async def test_a_service_lookup_failure_is_a_connection_error(
+        self, session, speaking_lock
+    ):
+        speaking_lock.gatt.services.error = BleakError(
+            "Service Discovery has not been performed yet"
+        )
+
+        async with session as lock:
+            with pytest.raises(BleConnectionError, match="Could not write"):
+                await lock.execute(Command.SEARCH_DEVICE_FEATURE, encrypted=False)
 
     async def test_silence_is_no_response(self, session, speaking_lock, monkeypatch):
         monkeypatch.setattr(ble, "RESPONSE_TIMEOUT", 0.01)

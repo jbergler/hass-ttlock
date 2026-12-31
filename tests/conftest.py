@@ -7,6 +7,7 @@ from time import time
 import types
 from typing import Any, NamedTuple
 from unittest.mock import AsyncMock, MagicMock, patch
+import warnings
 
 from aiohttp import ClientSession
 from bleak.backends.device import BLEDevice
@@ -23,7 +24,7 @@ import pytest
 from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.ttlock.api import TTLockApi
-from custom_components.ttlock.ble_protocol import FrameAssembler
+from custom_components.ttlock.ble_protocol import WRITE_UUID, FrameAssembler
 from custom_components.ttlock.capture import LockTrafficCapture
 from custom_components.ttlock.const import DOMAIN, TT_LOCKS
 from custom_components.ttlock.coordinator import LockUpdateCoordinator
@@ -479,6 +480,27 @@ def mock_bluetooth(
     return recorder
 
 
+class GattCharacteristic:
+    """A command characteristic: its identity and public writable payload size."""
+
+    def __init__(self, uuid: str, max_write_without_response_size: int = 20) -> None:
+        self.uuid = uuid
+        self.max_write_without_response_size = max_write_without_response_size
+
+
+class GattServices:
+    """Just enough of bleak's service collection to resolve characteristics."""
+
+    def __init__(self, characteristics: dict[str, GattCharacteristic]) -> None:
+        self.characteristics = characteristics
+        self.error: Exception | None = None
+
+    def get_characteristic(self, uuid: str) -> GattCharacteristic | None:
+        if self.error is not None:
+            raise self.error
+        return self.characteristics.get(uuid)
+
+
 class GattRecorder:
     """A connected BleakClient as ble.py sees it, recording every call.
 
@@ -504,8 +526,20 @@ class GattRecorder:
         self.written_uuids: list[str] = []
         self.received: list[bytes] = []
         self.responder: Callable[[bytes], list[bytes]] | None = None
-        self.mtu_size: int | None = 23
+        self.write_characteristic = GattCharacteristic(WRITE_UUID)
+        self.services = GattServices({WRITE_UUID: self.write_characteristic})
         self._inbound = FrameAssembler()
+
+    @property
+    def mtu_size(self) -> int:
+        """Warns like BlueZ does until its MTU is acquired; ble.py must not read it."""
+        warnings.warn(
+            "Using default MTU value. Call _acquire_mtu() or set "
+            "_mtu_size first to avoid this warning.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return 23
 
     async def start_notify(self, uuid: str, handler: Callable) -> None:
         if self.notify_error is not None:
@@ -519,12 +553,12 @@ class GattRecorder:
             raise self.notify_error
 
     async def write_gatt_char(
-        self, uuid: str, data: bytes, response: bool = True
+        self, characteristic: GattCharacteristic, data: bytes, response: bool = True
     ) -> None:
         if self.write_error is not None:
             raise self.write_error
         self.writes.append(bytes(data))
-        self.written_uuids.append(uuid)
+        self.written_uuids.append(characteristic.uuid)
         for raw in self._inbound.feed(bytes(data)):
             self.received.append(raw)
             if self.responder is not None and self.notify_handler is not None:
