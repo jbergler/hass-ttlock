@@ -24,6 +24,7 @@ from aiohttp import ClientResponseError
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import DeviceInfo, Entity
@@ -756,6 +757,9 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
                         SensorState.closed,
                     ):
                         new_data.sensor.opened = state.opened == SensorState.opened
+                except ConfigEntryAuthFailed:
+                    # A dead token isn't a flaky read - never tolerate it.
+                    raise
                 except Exception as err:
                     if not self._state_ever_read:
                         # no read has ever landed: tolerate the failure so
@@ -795,6 +799,10 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
                     self._gateways_last_fetched = now
             else:
                 new_data.gateways = []
+        except ConfigEntryAuthFailed:
+            # Let HA start reauth and stop polling; wrapped in UpdateFailed it
+            # would keep sending the dead token every interval.
+            raise
         except Exception as err:
             raise _update_failed(err) from err
         else:
@@ -994,6 +1002,12 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
         else:
             try:
                 state = await self.api.get_lock_state(self.lock_id)
+            except ConfigEntryAuthFailed:
+                # Surface a dead token to reauth now instead of waiting for the
+                # next poll.
+                if self.config_entry is not None:
+                    self.config_entry.async_start_reauth_if_available(self.hass)
+                return
             except Exception:
                 _LOGGER.debug(
                     "Could not check lock %s after its auto-lock delay",
@@ -1169,6 +1183,8 @@ class GatewaysUpdateCoordinator(DataUpdateCoordinator[dict[int, Gateway]]):
         try:
             gateways = await self.api.get_gateways()
             return {gateway.id: gateway for gateway in gateways}
+        except ConfigEntryAuthFailed:
+            raise
         except Exception as err:
             raise _update_failed(err) from err
 

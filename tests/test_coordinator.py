@@ -4,7 +4,7 @@ import asyncio
 from datetime import timedelta
 import logging
 from types import MappingProxyType
-from unittest.mock import AsyncMock, Mock, PropertyMock
+from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 
 from aiohttp import ClientResponseError, RequestInfo
 import dateparser
@@ -16,7 +16,7 @@ from pytest_homeassistant.common import (
 )
 from yarl import URL
 
-from custom_components.ttlock.api import RequestFailed, TTLockApi
+from custom_components.ttlock.api import AuthFailed, RequestFailed, TTLockApi
 from custom_components.ttlock.ble import BleData
 from custom_components.ttlock.ble_protocol import LockStatus
 from custom_components.ttlock.capture import LockTrafficCapture
@@ -48,6 +48,8 @@ from custom_components.ttlock.models import (
     WebhookEvent,
 )
 from custom_components.ttlock.store import LockStateStore
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.util import dt as dt_util
@@ -1721,6 +1723,31 @@ class TestLockUpdateCoordinator:
             assert coordinator.data.locked is False
             assert coordinator.data.last_reason == "unlock by IC card"
 
+        async def test_auto_lock_auth_failure_starts_reauth(
+            self, coordinator: LockUpdateCoordinator, mock_api_responses, monkeypatch
+        ):
+            mock_api_responses("default")
+            await coordinator.async_refresh()
+            coordinator.data.locked = True
+            coordinator.data.auto_lock_seconds = 1
+            coordinator.data.passage_mode_config = None
+            get_lock_state = AsyncMock(
+                side_effect=AuthFailed("dead token", errcode=10004)
+            )
+            monkeypatch.setattr(coordinator.api, "get_lock_state", get_lock_state)
+
+            with patch.object(
+                ConfigEntry, "async_start_reauth_if_available"
+            ) as start_reauth:
+                coordinator._process_webhook_data(
+                    WebhookEvent.model_validate(WEBHOOK_UNLOCK_10AM_UTC)
+                )
+                await asyncio.sleep(1.5)
+
+            start_reauth.assert_called_once_with(coordinator.hass)
+            # One missed check doesn't make the lock unavailable.
+            assert coordinator.last_update_success is True
+
         async def test_auto_lock_failed_read_keeps_last_known_state(
             self, coordinator: LockUpdateCoordinator, mock_api_responses, monkeypatch
         ):
@@ -2062,6 +2089,20 @@ class TestLockUpdateCoordinator:
             with pytest.raises(UpdateFailed):
                 await coordinator._async_update_data()
 
+        async def test_auth_failed_from_lock_state_is_not_tolerated(
+            self, coordinator: LockUpdateCoordinator, mock_api_responses, monkeypatch
+        ):
+            """A rejected token is not a flaky read - it has to reach reauth."""
+            mock_api_responses("default")
+            monkeypatch.setattr(
+                coordinator.api,
+                "get_lock_state",
+                AsyncMock(side_effect=AuthFailed("dead token", errcode=10004)),
+            )
+
+            with pytest.raises(ConfigEntryAuthFailed):
+                await coordinator._async_update_data()
+
     class TestLockUnlock:
         async def test_lock_success_updates_state(
             self, coordinator: LockUpdateCoordinator, mock_api_responses, monkeypatch
@@ -2233,6 +2274,16 @@ class TestGatewaysUpdateCoordinator:
         api.get_gateways = AsyncMock(side_effect=RequestFailed("boom"))
 
         with pytest.raises(UpdateFailed):
+            await gateways_coordinator._async_update_data()
+
+    async def test_auth_failed_is_not_wrapped_in_update_failed(self, hass, api):
+        config_entry = MockConfigEntry(domain=DOMAIN)
+        gateways_coordinator = GatewaysUpdateCoordinator(hass, config_entry, api)
+        api.get_gateways = AsyncMock(
+            side_effect=AuthFailed("dead token", errcode=10004)
+        )
+
+        with pytest.raises(ConfigEntryAuthFailed):
             await gateways_coordinator._async_update_data()
 
     async def test_http_error_log_leaves_out_the_request_url(self, hass, api, caplog):

@@ -21,6 +21,16 @@ State reaches HA three ways, merged by `LockUpdateCoordinator`:
 
 **Don't** collapse the webhook path in favour of "just poll faster." **Don't** speed up polling to refresh the one value BLE already gives for free — a poll fetches more than lock state.
 
+## Auth failures
+
+TTLock answers a rejected call — including a rejected token refresh — with HTTP 200 and an `errcode`. Every reply is classified by `api.classify_errcode`:
+
+- Credential errcodes (`api.AUTH_ERRCODES`, e.g. `10003`, `10004`, `10011`) mean the account's login or the developer application's credentials are bad. Retrying cannot fix them, so they start Home Assistant's reauth flow:
+  - `TTLockApi._parse_resp` raises `AuthFailed` (a `RequestFailed` that is also a `ConfigEntryAuthFailed`) for credential errcodes on any API call.
+  - `TTLockAuthImplementation._async_refresh_token` fails closed: only `api.TRANSIENT_ERRCODES` (`90000`, `30006`, `80000`) raise `OAuth2TokenRequestTransientError` and retry; credential **and unrecognised** errcodes raise `OAuth2TokenRequestReauthError`, so a rejected reply is never merged into the stored token. A 200 reply with no errcode and no `access_token` raises `OAuth2TokenRequestConnectionError`.
+- Setup and both coordinators let `ConfigEntryAuthFailed` through un-wrapped, so HA starts reauth and the coordinator stops polling with the dead token. The auto-lock probe starts reauth when its read is rejected. **Don't** add a catch-all that swallows it.
+- `config_flow.py`'s reauth reuses the entry's own developer application and region, replaces only the token and the stored account `uid`, and shows a form error if the login belongs to a different TTLock account. It aborts if the credential is missing or its provider is unavailable.
+
 ## File map
 
 - `api.py` — `TTLockApi`, the TTLock cloud REST client, plus the OAuth2 implementation classes.

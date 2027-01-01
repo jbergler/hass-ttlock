@@ -19,6 +19,9 @@ CONF_WEBHOOK_STATUS = "webhook_status"
 # "eu" (DEFAULT_REGION), preserving the historic hardcoded-EU behaviour.
 CONF_REGION = "region"
 DEFAULT_REGION = "eu"
+# The TTLock account id from the password grant, stored in entry.data so a
+# reauth login can be checked against the account the entry belongs to.
+CONF_UID = "uid"
 # Option labels live in translations (selector.region.options) - keep this
 # to endpoints only.
 REGIONS: dict[str, dict[str, str]] = {
