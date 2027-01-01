@@ -37,6 +37,7 @@ from custom_components.ttlock.coordinator import (
     SensorData,
     async_add_when_sensor_present,
     door_state_known,
+    lock_action,
 )
 from custom_components.ttlock.models import (
     Gateway,
@@ -76,6 +77,20 @@ def lock_state(request):
 
 def ts(time: str = "now"):
     return dateparser.parse(time)
+
+
+def _patch_lock_state(monkeypatch, state, on_read=None):
+    """Replace the cloud lock-state read; `on_read` runs inside the await."""
+
+    async def mock_get_lock_state(*args, **kwargs):
+        if on_read is not None:
+            on_read()
+        return WireLockState.model_validate(state)
+
+    monkeypatch.setattr(
+        "custom_components.ttlock.api.TTLockApi.get_lock_state",
+        mock_get_lock_state,
+    )
 
 
 class TestLockState:
@@ -386,6 +401,100 @@ class TestLockUpdateCoordinator:
 
             await coordinator.async_refresh()
             assert coordinator.data.locked is True
+
+        async def test_an_action_finishing_mid_poll_does_not_stay_pending(
+            self,
+            coordinator: LockUpdateCoordinator,
+            mock_api_responses,
+            monkeypatch,
+        ):
+            """The poll copies state before its awaits; an action that ends
+            while they are in flight must not be resurrected by that copy.
+            """
+            mock_api_responses("default")
+            await coordinator.async_refresh()
+
+            action = lock_action(coordinator)
+            action.__enter__()
+
+            _patch_lock_state(
+                monkeypatch,
+                LOCK_STATE_LOCKED,
+                on_read=lambda: action.__exit__(None, None, None),
+            )
+
+            await coordinator.async_refresh()
+
+            assert coordinator.data.locked is True
+            assert coordinator.data.action_pending is False
+
+        async def test_an_action_starting_mid_poll_stays_pending(
+            self,
+            coordinator: LockUpdateCoordinator,
+            mock_api_responses,
+            monkeypatch,
+        ):
+            mock_api_responses("default")
+            await coordinator.async_refresh()
+
+            action = lock_action(coordinator)
+            _patch_lock_state(monkeypatch, LOCK_STATE_LOCKED, on_read=action.__enter__)
+
+            await coordinator.async_refresh()
+            assert coordinator.data.action_pending is True
+
+            action.__exit__(None, None, None)
+            assert coordinator.data.action_pending is False
+
+        async def test_a_lock_finishing_mid_poll_keeps_its_state(
+            self,
+            coordinator: LockUpdateCoordinator,
+            mock_api_responses,
+            monkeypatch,
+        ):
+            """A lock command sets `locked` when the cloud call returns. A
+            poll that read the bolt before that must not put the old state
+            back.
+            """
+            mock_api_responses("default")
+            await coordinator.async_refresh()
+            assert coordinator.data.locked is False
+
+            def finish_lock():
+                coordinator.data.locked = True
+
+            _patch_lock_state(monkeypatch, LOCK_STATE_UNLOCKED, on_read=finish_lock)
+
+            await coordinator.async_refresh()
+
+            assert coordinator.data.locked is True
+
+        async def test_a_webhook_during_a_poll_is_not_overwritten(
+            self,
+            coordinator: LockUpdateCoordinator,
+            mock_api_responses,
+            monkeypatch,
+        ):
+            """A webhook replaces `self.data` while the poll awaits; the
+            poll's older copy must not undo it.
+            """
+            mock_api_responses("default")
+            await coordinator.async_refresh()
+            assert coordinator.data.locked is False
+
+            def webhook_locks():
+                coordinator._process_webhook_data(
+                    WebhookEvent.model_validate(WEBHOOK_LOCK_10AM_UTC)
+                )
+
+            _patch_lock_state(monkeypatch, LOCK_STATE_UNLOCKED, on_read=webhook_locks)
+
+            await coordinator.async_refresh()
+
+            assert coordinator.data.locked is True
+            assert coordinator.data.battery_level == 40
+            assert coordinator.data.last_user == "test"
+            assert coordinator.data.last_reason == "lock by lock key"
 
         async def test_a_cloud_unknown_does_not_claim_the_lock_is_unlocked(
             self,
