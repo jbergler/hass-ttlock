@@ -78,6 +78,30 @@ def ts(time: str = "now"):
     return dateparser.parse(time)
 
 
+def _shifted(
+    payload: dict,
+    *,
+    lock_delta: timedelta = timedelta(0),
+    server_delta: timedelta = timedelta(0),
+) -> WebhookEvent:
+    """The payload with its lock and server timestamps shifted."""
+    return WebhookEvent.model_validate(
+        {
+            **payload,
+            "lockDate": payload["lockDate"] + int(lock_delta.total_seconds() * 1000),
+            "serverDate": payload["serverDate"]
+            + int(server_delta.total_seconds() * 1000),
+        }
+    )
+
+
+def _stamped(payload: dict, *, lock_ms: int, server_ms: int) -> WebhookEvent:
+    """The payload with explicit lock and server timestamps."""
+    return WebhookEvent.model_validate(
+        {**payload, "lockDate": lock_ms, "serverDate": server_ms}
+    )
+
+
 class TestLockState:
     class TestPassageModeActive:
         @pytest.mark.parametrize(
@@ -779,6 +803,23 @@ class TestLockUpdateCoordinator:
             assert heard.data.battery_level == 87
             assert heard.data.sensor.opened is False
             assert notified.call_count == 1
+
+        async def test_a_webhook_older_than_the_local_read_is_ignored(
+            self, heard, radio
+        ):
+            radio(LockStatus(battery=87, locked=True, door_open=None))
+            await heard._async_local_refresh(dt_util.utcnow())
+            now_ms = int(dt_util.utcnow().timestamp() * 1000)
+
+            heard._process_webhook_data(
+                _stamped(
+                    {**WEBHOOK_UNLOCK_10AM_UTC, "lockId": heard.lock_id},
+                    lock_ms=now_ms - 60_000,
+                    server_ms=now_ms,
+                )
+            )
+
+            assert heard.data.locked is True
 
         async def test_a_lock_without_a_door_gets_no_door_state(self, heard, radio):
             """No door byte in the reply, so there is nothing to publish."""
@@ -1672,12 +1713,7 @@ class TestLockUpdateCoordinator:
             monkeypatch.setattr(coordinator.api, "get_lock_state", get_lock_state)
 
             # the lock's clock is a minute behind the server's
-            event = WebhookEvent.model_validate(
-                {
-                    **WEBHOOK_UNLOCK_10AM_UTC,
-                    "lockDate": 1682244437000,
-                }
-            )
+            event = _shifted(WEBHOOK_UNLOCK_10AM_UTC, lock_delta=-timedelta(minutes=1))
             coordinator._process_webhook_data(event)
             await asyncio.sleep(0.5)
 
@@ -1921,12 +1957,17 @@ class TestLockUpdateCoordinator:
             await coordinator.async_refresh()
             coordinator.data.locked = False
 
-            event = WebhookEvent.model_validate(
-                {**WEBHOOK_LOCK_10AM_UTC, "lockId": coordinator.lock_id + 1}
+            coordinator._process_webhook_data(
+                _shifted(
+                    {**WEBHOOK_LOCK_10AM_UTC, "lockId": coordinator.lock_id + 1},
+                    lock_delta=timedelta(minutes=1),
+                )
             )
-            coordinator._process_webhook_data(event)
-
             assert coordinator.data.locked is False
+            coordinator._process_webhook_data(
+                WebhookEvent.model_validate(WEBHOOK_LOCK_10AM_UTC)
+            )
+            assert coordinator.data.locked is True
 
         async def test_ignores_unsuccessful_events(
             self, coordinator: LockUpdateCoordinator, mock_api_responses
@@ -1935,10 +1976,209 @@ class TestLockUpdateCoordinator:
             await coordinator.async_refresh()
             coordinator.data.locked = False
 
-            event = WebhookEvent.model_validate({**WEBHOOK_LOCK_10AM_UTC, "success": 0})
-            coordinator._process_webhook_data(event)
+            coordinator._process_webhook_data(
+                _shifted(
+                    {**WEBHOOK_LOCK_10AM_UTC, "success": 0},
+                    lock_delta=timedelta(minutes=1),
+                )
+            )
+            assert coordinator.data.locked is False
+            coordinator._process_webhook_data(
+                WebhookEvent.model_validate(WEBHOOK_LOCK_10AM_UTC)
+            )
+            assert coordinator.data.locked is True
+
+        async def test_a_report_about_another_record_does_not_set_the_order(
+            self, coordinator: LockUpdateCoordinator, mock_api_responses
+        ):
+            mock_api_responses("default")
+            await coordinator.async_refresh()
+            coordinator.data.auto_lock_seconds = -1
+
+            coordinator._process_webhook_data(
+                _shifted(
+                    {**WEBHOOK_LOCK_10AM_UTC, "recordType": 44},
+                    lock_delta=timedelta(minutes=1),
+                )
+            )
+            coordinator._process_webhook_data(
+                WebhookEvent.model_validate(WEBHOOK_LOCK_10AM_UTC)
+            )
+
+            assert coordinator.data.locked is True
+
+        async def test_reports_with_the_same_timestamp_count_in_order(
+            self, coordinator: LockUpdateCoordinator, mock_api_responses
+        ):
+            mock_api_responses("default")
+            await coordinator.async_refresh()
+            coordinator.data.auto_lock_seconds = -1
+
+            for payload, locked in (
+                (WEBHOOK_UNLOCK_10AM_UTC, False),
+                (WEBHOOK_LOCK_10AM_UTC, True),
+            ):
+                coordinator._process_webhook_data(WebhookEvent.model_validate(payload))
+                assert coordinator.data.locked is locked
+
+        @pytest.mark.parametrize(
+            ("newer", "older", "locked"),
+            [
+                (WEBHOOK_UNLOCK_10AM_UTC, WEBHOOK_LOCK_10AM_UTC, False),
+                (WEBHOOK_LOCK_10AM_UTC, WEBHOOK_UNLOCK_10AM_UTC, True),
+            ],
+        )
+        async def test_a_report_older_than_the_newest_of_its_part_is_ignored(
+            self,
+            coordinator: LockUpdateCoordinator,
+            mock_api_responses,
+            newer: dict,
+            older: dict,
+            locked: bool,
+        ):
+            mock_api_responses("default")
+            await coordinator.async_refresh()
+            coordinator.data.auto_lock_seconds = -1
+
+            coordinator._process_webhook_data(WebhookEvent.model_validate(newer))
+            coordinator._process_webhook_data(
+                _shifted(older, lock_delta=-timedelta(minutes=1))
+            )
+
+            assert coordinator.data.locked is locked
+
+        async def test_a_late_door_report_is_ignored(
+            self, coordinator: LockUpdateCoordinator, mock_api_responses
+        ):
+            mock_api_responses("with_sensor")
+            await coordinator.async_refresh()
+            assert coordinator.data.sensor is not None
+            coordinator.data.sensor.opened = False
+
+            coordinator._process_webhook_data(
+                WebhookEvent.model_validate(WEBHOOK_SENSOR_OPEN)
+            )
+            coordinator._process_webhook_data(
+                _shifted(WEBHOOK_SENSOR_CLOSE, lock_delta=-timedelta(minutes=1))
+            )
+
+            assert coordinator.data.sensor.opened is True
+
+        @pytest.mark.parametrize(
+            ("late", "applied"),
+            [
+                (timedelta(minutes=29), True),
+                (timedelta(minutes=30), True),
+                (timedelta(minutes=31), False),
+            ],
+        )
+        async def test_a_report_uploaded_long_after_it_was_made_is_ignored(
+            self,
+            coordinator: LockUpdateCoordinator,
+            mock_api_responses,
+            late: timedelta,
+            applied: bool,
+        ):
+            mock_api_responses("default")
+            await coordinator.async_refresh()
+
+            coordinator._process_webhook_data(
+                _shifted(WEBHOOK_LOCK_10AM_UTC, server_delta=late)
+            )
+
+            assert coordinator.data.locked is applied
+
+        async def test_a_stale_report_of_any_type_is_ignored(
+            self, coordinator: LockUpdateCoordinator, mock_api_responses
+        ):
+            mock_api_responses("default")
+            await coordinator.async_refresh()
+
+            coordinator._process_webhook_data(
+                _shifted(
+                    {**WEBHOOK_LOCK_10AM_UTC, "recordType": 44},
+                    server_delta=timedelta(minutes=31),
+                )
+            )
+
+            assert coordinator.data.battery_level == 90
+
+        async def test_a_report_older_than_the_last_poll_is_ignored(
+            self, coordinator: LockUpdateCoordinator, mock_api_responses
+        ):
+            mock_api_responses("default")
+            await coordinator.async_refresh()
+            now_ms = int(dt_util.utcnow().timestamp() * 1000)
+
+            coordinator._process_webhook_data(
+                _stamped(
+                    WEBHOOK_LOCK_10AM_UTC,
+                    lock_ms=now_ms - 60_000,
+                    server_ms=now_ms,
+                )
+            )
 
             assert coordinator.data.locked is False
+
+        async def test_a_report_older_than_the_last_door_read_is_ignored(
+            self, coordinator: LockUpdateCoordinator, mock_api_responses
+        ):
+            mock_api_responses("with_sensor")
+            await coordinator.async_refresh()
+            assert coordinator.data.sensor is not None
+            coordinator.data.sensor.opened = False
+            now_ms = int(dt_util.utcnow().timestamp() * 1000)
+
+            coordinator._process_webhook_data(
+                _stamped(WEBHOOK_SENSOR_OPEN, lock_ms=now_ms - 60_000, server_ms=now_ms)
+            )
+
+            assert coordinator.data.sensor.opened is False
+
+        async def test_a_report_after_the_last_read_is_applied(
+            self, coordinator: LockUpdateCoordinator, mock_api_responses
+        ):
+            mock_api_responses("default")
+            await coordinator.async_refresh()
+            now_ms = int(dt_util.utcnow().timestamp() * 1000)
+
+            coordinator._process_webhook_data(
+                _stamped(
+                    WEBHOOK_LOCK_10AM_UTC,
+                    lock_ms=now_ms + 60_000,
+                    server_ms=now_ms + 60_000,
+                )
+            )
+
+            assert coordinator.data.locked is True
+
+        async def test_a_webhook_older_than_the_auto_lock_check_is_ignored(
+            self,
+            coordinator: LockUpdateCoordinator,
+            mock_api_responses,
+            monkeypatch,
+        ):
+            mock_api_responses("default")
+            await coordinator.async_refresh()
+            coordinator.data.auto_lock_seconds = -1
+            monkeypatch.setattr(
+                coordinator.api,
+                "get_lock_state",
+                AsyncMock(return_value=WireLockState.model_validate(LOCK_STATE_LOCKED)),
+            )
+
+            await coordinator._async_verify_auto_lock()
+            assert coordinator.data.locked is True
+            now_ms = int(dt_util.utcnow().timestamp() * 1000)
+            coordinator._process_webhook_data(
+                _stamped(
+                    WEBHOOK_UNLOCK_10AM_UTC,
+                    lock_ms=now_ms - 60_000,
+                    server_ms=now_ms,
+                )
+            )
+
+            assert coordinator.data.locked is True
 
     class TestAsyncUpdateDataErrors:
         async def test_wraps_api_errors_in_update_failed(
@@ -1985,6 +2225,36 @@ class TestLockUpdateCoordinator:
 
             assert coordinator.data.locked is False
             assert coordinator.data.action_pending is False
+
+        @pytest.mark.parametrize(
+            ("command", "stale", "expected"),
+            [
+                ("lock", WEBHOOK_UNLOCK_10AM_UTC, True),
+                ("unlock", WEBHOOK_LOCK_10AM_UTC, False),
+            ],
+        )
+        async def test_an_event_older_than_the_command_is_ignored(
+            self,
+            coordinator: LockUpdateCoordinator,
+            mock_api_responses,
+            monkeypatch,
+            command: str,
+            stale: dict,
+            expected: bool,
+        ):
+            mock_api_responses("default")
+            await coordinator.async_refresh()
+            coordinator.data.locked = command == "unlock"
+            coordinator.data.auto_lock_seconds = -1
+            monkeypatch.setattr(coordinator.api, command, AsyncMock(return_value=True))
+
+            await getattr(coordinator, command)()
+            now_ms = int(dt_util.utcnow().timestamp() * 1000)
+            coordinator._process_webhook_data(
+                _stamped(stale, lock_ms=now_ms - 60_000, server_ms=now_ms)
+            )
+
+            assert coordinator.data.locked is expected
 
         async def test_unlock_success_updates_state(
             self, coordinator: LockUpdateCoordinator, mock_api_responses, monkeypatch

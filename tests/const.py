@@ -185,12 +185,14 @@ PASSAGE_MODE_ALL_DAY_WEEKDAYS = {
     "passageMode": 1,
 }
 
+# Kept in the future, with the original local time of day, so a poll that runs
+# during a test never makes these fixture reports look stale.
 _WEBHOOK_BASE = {
     "lockId": BASIC_LOCK_DETAILS["lockId"],
     "lockMac": BASIC_LOCK_DETAILS["lockMac"],
     "electricQuantity": 40,
-    "serverDate": 1682244497000,
-    "lockDate": 1682244497000,
+    "serverDate": 4080622097000,
+    "lockDate": 4080622097000,
 }
 
 WEBHOOK_LOCK_10AM_UTC = {
