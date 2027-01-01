@@ -13,13 +13,17 @@ import logging
 
 from homeassistant.components.event import EventEntity
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import ATTR_ENTITY_ID
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import (
     CONF_EVENT_MAX_AGE,
     DEFAULT_EVENT_MAX_AGE_MINUTES,
+    DOMAIN,
+    EVENT_LOCK_ACTIVITY,
     SIGNAL_LOCK_ACTIVITY,
 )
 from .coordinator import LockUpdateCoordinator, lock_coordinators
@@ -56,6 +60,7 @@ class LockActivityEvent(EventEntity):
     def __init__(self, coordinator: LockUpdateCoordinator, max_age: timedelta) -> None:
         """Initialize. A max_age of zero accepts activity of any age."""
         self._lock_id = coordinator.lock_id
+        self._lock_unique_id = f"{coordinator.unique_id}-lock"
         self._max_age = max_age
         self._attr_unique_id = f"{coordinator.unique_id}-lockactivityevent"
         self._attr_device_info = coordinator.device_info
@@ -102,3 +107,19 @@ class LockActivityEvent(EventEntity):
             },
         )
         self.async_write_ha_state()
+
+        # Filed under the lock, where people look for it. Without one (it can be
+        # removed from the registry), under this entity.
+        lock_entity_id = er.async_get(self.hass).async_get_entity_id(
+            "lock", DOMAIN, self._lock_unique_id
+        )
+        self.hass.bus.async_fire(
+            EVENT_LOCK_ACTIVITY,
+            {
+                ATTR_ENTITY_ID: lock_entity_id or self.entity_id,
+                "event_type": activity.type.value,
+                "method": activity.method,
+                "operator": activity.operator,
+                "description": activity.description,
+            },
+        )

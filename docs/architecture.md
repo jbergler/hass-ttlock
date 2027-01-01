@@ -45,7 +45,8 @@ TTLock answers a rejected call — including a rejected token refresh — with H
 - `webhook.py` — receives TTLock's push notifications; see its module docstring.
 - `services.py` / `services.yaml` — custom service actions (passcodes, passage mode, autolock, records, etc.).
 - `diagnostics.py` — HA diagnostics export.
-- `event.py` — `LockActivityEvent`, one per lock: fires for each Lock activity from the webhook, unless it is older than the entry's maximum event age. Not a `BaseLockEntity`, because it follows the webhook rather than the coordinator and stays available when polling fails.
+- `event.py` — `LockActivityEvent`, one per lock: fires for each Lock activity from the webhook, unless it is older than the entry's maximum event age. Not a `BaseLockEntity`, because it follows the webhook rather than the coordinator and stays available when polling fails. It also fires `ttlock_lock_activity` on the event bus.
+- `logbook.py` — turns `ttlock_lock_activity` into a readable line under the lock in the Activity view, where Home Assistant shows only the event type of an event entity.
 - `lock.py`, `binary_sensor.py`, `sensor.py`, `switch.py` — entity platforms. `binary_sensor.py` includes both per-lock sensors (door sensor, passage mode) and `GatewaySensor` (per-gateway online/offline, from `GatewaysUpdateCoordinator`).
 - `brand/` — local copy of the icon assets also submitted to `home-assistant/brands`.
 - `translations/` — `en.json` is the source of truth; mirror its structure when adding new strings, don't auto-translate the other languages.

@@ -147,6 +147,12 @@ The other attributes give the details:
 
 TTLock's passcode field is never included. `operator` is whatever name TTLock sends: if it sends a code as the name, the code is hidden only on records of unlocking or locking by passcode.
 
+### In the Activity view
+
+Each event also adds a line to the lock in **Activity**, such as "Front door unlocked by Dan (fingerprint)". Anyone who can see that view can see the names.
+
+The event entity adds its own line with only the event type. To drop it, [exclude the entity from Activity](https://www.home-assistant.io/integrations/logbook/).
+
 ### Late records
 
 A lock that was out of contact can send old records when it reconnects. Records that were already more than 60 minutes old when they reached TTLock do not fire the event. Change **Maximum event age** under **Settings > Devices & services > TTLock > Configure**, or set it to 0 to accept records of any age.
