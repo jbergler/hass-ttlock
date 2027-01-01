@@ -1003,8 +1003,12 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
             try:
                 state = await self.api.get_lock_state(self.lock_id)
             except ConfigEntryAuthFailed:
-                # Surface a dead token to reauth now instead of waiting for the
-                # next poll.
+                # Surface a rejected token to reauth now instead of waiting for
+                # the next poll.
+                _LOGGER.warning(
+                    "TTLock rejected the token while checking auto-lock for lock %s",
+                    self.lock_id,
+                )
                 if self.config_entry is not None:
                     self.config_entry.async_start_reauth_if_available(self.hass)
                 return

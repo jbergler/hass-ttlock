@@ -405,7 +405,7 @@ async def test_reauth_rejection_without_errmsg_stays_on_the_form(hass: HomeAssis
 
     assert result["type"] is FlowResultType.FORM
     assert result["step_id"] == "auth"
-    assert result["errors"] == {"base": "TTLock rejected the login"}
+    assert result["errors"] == {"base": "login_rejected"}
     assert entry.data["token"]["access_token"] == "dead"
 
 

@@ -10,6 +10,7 @@
       }
     },
     "error": {
+      "login_rejected": "TTLock rejected the login.",
       "wrong_account": "That login belongs to a different TTLock account than this entry. Log in with the account the entry was set up with."
     },
     "abort": {

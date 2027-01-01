@@ -98,17 +98,17 @@ class RequestFailed(HomeAssistantError):
 
 
 class AuthFailed(RequestFailed, ConfigEntryAuthFailed):
-    """TTLock rejected the account's token or app credentials (AUTH_ERRCODES).
+    """TTLock rejected the account's token or developer application credentials.
 
-    Also a ConfigEntryAuthFailed, so setup and DataUpdateCoordinator start
-    Home Assistant's reauth flow instead of retrying something only a new
-    login can fix.
+    The credential errcodes live in AUTH_ERRCODES. Also a ConfigEntryAuthFailed,
+    so setup and DataUpdateCoordinator start Home Assistant's reauth flow
+    instead of retrying something only a new login can fix.
     """
 
 
 # TTLock errcodes (docs/ttlock-cloud-api/errorCode.md) meaning the account's
-# credentials themselves are bad. Retrying does not fix them; re-authenticating
-# does (see AuthFailed and _async_refresh_token).
+# login or the developer application's credentials are bad. Retrying does not
+# fix them; re-authenticating does (see AuthFailed and _async_refresh_token).
 AUTH_ERRCODES = frozenset({10000, 10001, 10003, 10004, 10007, 10011})
 
 # Normal transient failures: API rate limit, clock skew right after boot, and

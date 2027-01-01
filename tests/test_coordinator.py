@@ -1724,7 +1724,11 @@ class TestLockUpdateCoordinator:
             assert coordinator.data.last_reason == "unlock by IC card"
 
         async def test_auto_lock_auth_failure_starts_reauth(
-            self, coordinator: LockUpdateCoordinator, mock_api_responses, monkeypatch
+            self,
+            coordinator: LockUpdateCoordinator,
+            mock_api_responses,
+            monkeypatch,
+            caplog,
         ):
             mock_api_responses("default")
             await coordinator.async_refresh()
@@ -1745,6 +1749,7 @@ class TestLockUpdateCoordinator:
                 await asyncio.sleep(1.5)
 
             start_reauth.assert_called_once_with(coordinator.hass)
+            assert "rejected the token while checking auto-lock" in caplog.text
             # One missed check doesn't make the lock unavailable.
             assert coordinator.last_update_success is True
 

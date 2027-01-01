@@ -102,7 +102,7 @@ class TTLockAuthFlowHandler(
             )
             kind = classify_errcode(session)
             if kind is not ErrcodeKind.OK or not session.get("access_token"):
-                errors["base"] = session.get("errmsg") or "TTLock rejected the login"
+                errors["base"] = session.get("errmsg") or "login_rejected"
             elif self.source == SOURCE_REAUTH and not self._same_account(session):
                 errors["base"] = "wrong_account"
             else:
@@ -128,12 +128,7 @@ class TTLockAuthFlowHandler(
 
     def _same_account(self, session: Mapping[str, Any]) -> bool:
         """Whether a login reply belongs to the entry's own TTLock account."""
-        entry = self._get_reauth_entry()
-        expected = entry.data.get(CONF_UID)
-        if expected is None:
-            # Entries created before CONF_UID existed still carry the uid in
-            # their stored token from the password grant.
-            expected = entry.data["token"].get("uid")
+        expected = _stored_account_uid(self._get_reauth_entry())
         return expected is None or session.get("uid") == expected
 
     async def async_oauth_create_entry(self, data: dict[str, Any]) -> ConfigFlowResult:
@@ -268,6 +263,18 @@ class TTLockOptionsFlow(OptionsFlow):
             ),
             description_placeholders={"webhook_url": webhook_url},
         )
+
+
+def _stored_account_uid(entry: ConfigEntry) -> Any | None:
+    """Return the TTLock account uid stored for an entry, if any.
+
+    Entries created before CONF_UID existed carry the uid only inside the
+    stored token from the password grant.
+    """
+    uid = entry.data.get(CONF_UID)
+    if uid is not None:
+        return uid
+    return entry.data.get("token", {}).get("uid")
 
 
 def _sibling_webhook_id(hass, auth_implementation: str) -> str | None:
