@@ -15,7 +15,7 @@ import asyncio
 from collections.abc import Callable
 from contextlib import contextmanager, suppress
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime, timedelta
 import logging
 from typing import Literal, TypeGuard
@@ -24,6 +24,7 @@ from aiohttp import ClientResponseError
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import DeviceInfo, Entity
@@ -190,6 +191,60 @@ def door_state_known(instance: SensorData | None) -> TypeGuard[SensorData]:
     wrong thing to wait for before publishing a door state.
     """
     return instance is not None and (instance.present or instance.opened is not None)
+
+
+def _merge_polled_sensor(
+    base: SensorData | None,
+    polled: SensorData | None,
+    live: SensorData | None,
+) -> SensorData | None:
+    """Merge the poll's door-sensor changes into the live sensor state.
+
+    `base` is the sensor the poll started from, `polled` is that copy with the
+    poll's reads applied, and `live` is the current sensor. Same rule as
+    `merge_polled_state`: a live change wins over the poll's older copy.
+    """
+    if base is None or polled is None or live is None:
+        # The sensor appeared or vanished on one side; the live-wins rule
+        # still applies.
+        return live if live != base else polled
+    merged = deepcopy(live)
+    for name in ("opened", "battery", "last_fetched"):
+        polled_value = getattr(polled, name)
+        if polled_value == getattr(base, name):
+            continue
+        if getattr(live, name) == getattr(base, name):
+            setattr(merged, name, polled_value)
+    return merged
+
+
+def merge_polled_state(
+    base: LockState, polled: LockState, live: LockState
+) -> LockState:
+    """Apply a poll's fetched changes to the state that is live now.
+
+    `base` is a snapshot of `self.data` from before the poll awaited the
+    cloud; `polled` is that snapshot with the poll's reads applied; `live` is
+    `self.data` now. Webhooks, lock/unlock results, local reads and service
+    calls can change state during those awaits - a poll change is kept only
+    when the live field still equals `base`, so those updates are not
+    overwritten by the poll's earlier copy. Fields the poll does not fetch
+    (`action_pending`, `last_user`, `last_reason`) come from `live` as-is.
+    """
+    merged = deepcopy(live)
+    for state_field in fields(LockState):
+        name = state_field.name
+        if name == "sensor":
+            merged.sensor = _merge_polled_sensor(
+                base.sensor, polled.sensor, live.sensor
+            )
+            continue
+        polled_value = getattr(polled, name)
+        if polled_value == getattr(base, name):
+            continue
+        if getattr(live, name) == getattr(base, name):
+            setattr(merged, name, polled_value)
+    return merged
 
 
 def async_add_when_sensor_present(
@@ -649,7 +704,8 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
 
         try:
             now = dt_util.now()
-            new_data = deepcopy(self.data)
+            base = deepcopy(self.data)
+            new_data = deepcopy(base)
 
             # Refresh the ekey record first - downstream branches read
             # can_admin, remote_unlock_enabled, is_frozen, and the window.
@@ -725,6 +781,9 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
                     ):
                         new_data.sensor.opened = state.opened == SensorState.opened
                         self._note_state_read("door")
+                except ConfigEntryAuthFailed:
+                    # A dead token isn't a flaky read - never tolerate it.
+                    raise
                 except Exception as err:
                     if not self._state_ever_read:
                         # no read has ever landed: tolerate the failure so
@@ -764,10 +823,14 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
                     self._gateways_last_fetched = now
             else:
                 new_data.gateways = []
+        except ConfigEntryAuthFailed:
+            # Let HA start reauth and stop polling; wrapped in UpdateFailed it
+            # would keep sending the dead token every interval.
+            raise
         except Exception as err:
             raise _update_failed(err) from err
         else:
-            return new_data
+            return merge_polled_state(base, new_data, self.data)
 
     def _slow_tier_due(self, last_fetched: datetime | None, now: datetime) -> bool:
         """Whether a slow-tier fetch is due, given when it last ran.
@@ -999,6 +1062,16 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
         else:
             try:
                 state = await self.api.get_lock_state(self.lock_id)
+            except ConfigEntryAuthFailed:
+                # Surface a rejected token to reauth now instead of waiting for
+                # the next poll.
+                _LOGGER.warning(
+                    "TTLock rejected the token while checking auto-lock for lock %s",
+                    self.lock_id,
+                )
+                if self.config_entry is not None:
+                    self.config_entry.async_start_reauth_if_available(self.hass)
+                return
             except Exception:
                 _LOGGER.debug(
                     "Could not check lock %s after its auto-lock delay",
@@ -1180,6 +1253,8 @@ class GatewaysUpdateCoordinator(DataUpdateCoordinator[dict[int, Gateway]]):
         try:
             gateways = await self.api.get_gateways()
             return {gateway.id: gateway for gateway in gateways}
+        except ConfigEntryAuthFailed:
+            raise
         except Exception as err:
             raise _update_failed(err) from err
 

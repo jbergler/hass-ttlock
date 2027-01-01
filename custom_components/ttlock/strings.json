@@ -9,6 +9,10 @@
         "description": "TTLock won't push updates until this webhook URL is registered with your developer application:\n\n`{webhook_url}`\n\nOpen the [TTLock console]({console_url}) and paste it in as the callback URL, then submit. See [the setup docs]({docs_url}) for more. You can revisit this URL later from the integration's Configure screen."
       }
     },
+    "error": {
+      "login_rejected": "TTLock rejected the login.",
+      "wrong_account": "That login belongs to a different TTLock account than this entry. Log in with the account the entry was set up with."
+    },
     "abort": {
       "already_configured": "[%key:common::config_flow::abort::already_configured_account%]",
       "already_in_progress": "[%key:common::config_flow::abort::already_in_progress%]",
@@ -16,7 +20,8 @@
       "missing_configuration": "[%key:common::config_flow::abort::oauth2_missing_configuration%]",
       "authorize_url_timeout": "[%key:common::config_flow::abort::oauth2_authorize_url_timeout%]",
       "no_url_available": "[%key:common::config_flow::abort::oauth2_no_url_available%]",
-      "user_rejected_authorize": "[%key:common::config_flow::abort::oauth2_user_rejected_authorize%]"
+      "user_rejected_authorize": "[%key:common::config_flow::abort::oauth2_user_rejected_authorize%]",
+      "reauth_successful": "[%key:common::config_flow::abort::reauth_successful%]"
     },
     "create_entry": {
       "default": "[%key:common::config_flow::create_entry::authenticated%]"

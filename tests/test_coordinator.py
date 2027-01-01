@@ -4,7 +4,7 @@ import asyncio
 from datetime import timedelta
 import logging
 from types import MappingProxyType
-from unittest.mock import AsyncMock, Mock, PropertyMock
+from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 
 from aiohttp import ClientResponseError, RequestInfo
 import dateparser
@@ -16,7 +16,7 @@ from pytest_homeassistant.common import (
 )
 from yarl import URL
 
-from custom_components.ttlock.api import RequestFailed, TTLockApi
+from custom_components.ttlock.api import AuthFailed, RequestFailed, TTLockApi
 from custom_components.ttlock.ble import BleData
 from custom_components.ttlock.ble_protocol import LockStatus
 from custom_components.ttlock.capture import LockTrafficCapture
@@ -37,6 +37,7 @@ from custom_components.ttlock.coordinator import (
     SensorData,
     async_add_when_sensor_present,
     door_state_known,
+    lock_action,
 )
 from custom_components.ttlock.models import (
     Gateway,
@@ -47,6 +48,8 @@ from custom_components.ttlock.models import (
     WebhookEvent,
 )
 from custom_components.ttlock.store import LockStateStore
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.util import dt as dt_util
@@ -99,6 +102,20 @@ def _stamped(payload: dict, *, lock_ms: int, server_ms: int) -> WebhookEvent:
     """The payload with explicit lock and server timestamps."""
     return WebhookEvent.model_validate(
         {**payload, "lockDate": lock_ms, "serverDate": server_ms}
+    )
+
+
+def _patch_lock_state(monkeypatch, state, on_read=None):
+    """Replace the cloud lock-state read; `on_read` runs inside the await."""
+
+    async def mock_get_lock_state(*args, **kwargs):
+        if on_read is not None:
+            on_read()
+        return WireLockState.model_validate(state)
+
+    monkeypatch.setattr(
+        "custom_components.ttlock.api.TTLockApi.get_lock_state",
+        mock_get_lock_state,
     )
 
 
@@ -410,6 +427,100 @@ class TestLockUpdateCoordinator:
 
             await coordinator.async_refresh()
             assert coordinator.data.locked is True
+
+        async def test_an_action_finishing_mid_poll_does_not_stay_pending(
+            self,
+            coordinator: LockUpdateCoordinator,
+            mock_api_responses,
+            monkeypatch,
+        ):
+            """The poll copies state before its awaits; an action that ends
+            while they are in flight must not be resurrected by that copy.
+            """
+            mock_api_responses("default")
+            await coordinator.async_refresh()
+
+            action = lock_action(coordinator)
+            action.__enter__()
+
+            _patch_lock_state(
+                monkeypatch,
+                LOCK_STATE_LOCKED,
+                on_read=lambda: action.__exit__(None, None, None),
+            )
+
+            await coordinator.async_refresh()
+
+            assert coordinator.data.locked is True
+            assert coordinator.data.action_pending is False
+
+        async def test_an_action_starting_mid_poll_stays_pending(
+            self,
+            coordinator: LockUpdateCoordinator,
+            mock_api_responses,
+            monkeypatch,
+        ):
+            mock_api_responses("default")
+            await coordinator.async_refresh()
+
+            action = lock_action(coordinator)
+            _patch_lock_state(monkeypatch, LOCK_STATE_LOCKED, on_read=action.__enter__)
+
+            await coordinator.async_refresh()
+            assert coordinator.data.action_pending is True
+
+            action.__exit__(None, None, None)
+            assert coordinator.data.action_pending is False
+
+        async def test_a_lock_finishing_mid_poll_keeps_its_state(
+            self,
+            coordinator: LockUpdateCoordinator,
+            mock_api_responses,
+            monkeypatch,
+        ):
+            """A lock command sets `locked` when the cloud call returns. A
+            poll that read the bolt before that must not put the old state
+            back.
+            """
+            mock_api_responses("default")
+            await coordinator.async_refresh()
+            assert coordinator.data.locked is False
+
+            def finish_lock():
+                coordinator.data.locked = True
+
+            _patch_lock_state(monkeypatch, LOCK_STATE_UNLOCKED, on_read=finish_lock)
+
+            await coordinator.async_refresh()
+
+            assert coordinator.data.locked is True
+
+        async def test_a_webhook_during_a_poll_is_not_overwritten(
+            self,
+            coordinator: LockUpdateCoordinator,
+            mock_api_responses,
+            monkeypatch,
+        ):
+            """A webhook replaces `self.data` while the poll awaits; the
+            poll's older copy must not undo it.
+            """
+            mock_api_responses("default")
+            await coordinator.async_refresh()
+            assert coordinator.data.locked is False
+
+            def webhook_locks():
+                coordinator._process_webhook_data(
+                    WebhookEvent.model_validate(WEBHOOK_LOCK_10AM_UTC)
+                )
+
+            _patch_lock_state(monkeypatch, LOCK_STATE_UNLOCKED, on_read=webhook_locks)
+
+            await coordinator.async_refresh()
+
+            assert coordinator.data.locked is True
+            assert coordinator.data.battery_level == 40
+            assert coordinator.data.last_user == "test"
+            assert coordinator.data.last_reason == "lock by lock key"
 
         async def test_a_cloud_unknown_does_not_claim_the_lock_is_unlocked(
             self,
@@ -1653,6 +1764,36 @@ class TestLockUpdateCoordinator:
             assert coordinator.data.locked is False
             assert coordinator.data.last_reason == "unlock by IC card"
 
+        async def test_auto_lock_auth_failure_starts_reauth(
+            self,
+            coordinator: LockUpdateCoordinator,
+            mock_api_responses,
+            monkeypatch,
+            caplog,
+        ):
+            mock_api_responses("default")
+            await coordinator.async_refresh()
+            coordinator.data.locked = True
+            coordinator.data.auto_lock_seconds = 1
+            coordinator.data.passage_mode_config = None
+            get_lock_state = AsyncMock(
+                side_effect=AuthFailed("dead token", errcode=10004)
+            )
+            monkeypatch.setattr(coordinator.api, "get_lock_state", get_lock_state)
+
+            with patch.object(
+                ConfigEntry, "async_start_reauth_if_available"
+            ) as start_reauth:
+                coordinator._process_webhook_data(
+                    WebhookEvent.model_validate(WEBHOOK_UNLOCK_10AM_UTC)
+                )
+                await asyncio.sleep(1.5)
+
+            start_reauth.assert_called_once_with(coordinator.hass)
+            assert "rejected the token while checking auto-lock" in caplog.text
+            # One missed check doesn't make the lock unavailable.
+            assert coordinator.last_update_success is True
+
         async def test_auto_lock_failed_read_keeps_last_known_state(
             self, coordinator: LockUpdateCoordinator, mock_api_responses, monkeypatch
         ):
@@ -2193,6 +2334,20 @@ class TestLockUpdateCoordinator:
             with pytest.raises(UpdateFailed):
                 await coordinator._async_update_data()
 
+        async def test_auth_failed_from_lock_state_is_not_tolerated(
+            self, coordinator: LockUpdateCoordinator, mock_api_responses, monkeypatch
+        ):
+            """A rejected token is not a flaky read - it has to reach reauth."""
+            mock_api_responses("default")
+            monkeypatch.setattr(
+                coordinator.api,
+                "get_lock_state",
+                AsyncMock(side_effect=AuthFailed("dead token", errcode=10004)),
+            )
+
+            with pytest.raises(ConfigEntryAuthFailed):
+                await coordinator._async_update_data()
+
     class TestLockUnlock:
         async def test_lock_success_updates_state(
             self, coordinator: LockUpdateCoordinator, mock_api_responses, monkeypatch
@@ -2394,6 +2549,16 @@ class TestGatewaysUpdateCoordinator:
         api.get_gateways = AsyncMock(side_effect=RequestFailed("boom"))
 
         with pytest.raises(UpdateFailed):
+            await gateways_coordinator._async_update_data()
+
+    async def test_auth_failed_is_not_wrapped_in_update_failed(self, hass, api):
+        config_entry = MockConfigEntry(domain=DOMAIN)
+        gateways_coordinator = GatewaysUpdateCoordinator(hass, config_entry, api)
+        api.get_gateways = AsyncMock(
+            side_effect=AuthFailed("dead token", errcode=10004)
+        )
+
+        with pytest.raises(ConfigEntryAuthFailed):
             await gateways_coordinator._async_update_data()
 
     async def test_http_error_log_leaves_out_the_request_url(self, hass, api, caplog):

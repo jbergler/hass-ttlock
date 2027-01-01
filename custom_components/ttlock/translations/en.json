@@ -7,7 +7,12 @@
       "missing_configuration": "The component is not configured. Please follow the documentation.",
       "no_url_available": "No URL available. For information about this error, [check the help section]({docs_url})",
       "oauth_error": "Received invalid token data.",
-      "user_rejected_authorize": "Account linking rejected: {error}"
+      "user_rejected_authorize": "Account linking rejected: {error}",
+      "reauth_successful": "Re-authentication was successful"
+    },
+    "error": {
+      "login_rejected": "TTLock rejected the login.",
+      "wrong_account": "That login belongs to a different TTLock account than this entry. Log in with the account the entry was set up with."
     },
     "create_entry": {
       "default": "Successfully authenticated"
@@ -22,7 +27,7 @@
           "username": "Username"
         },
         "data_description": {
-          "region": "The TTLock cloud your account and developer app are registered with. EU / International covers everywhere except mainland China."
+          "region": "The TTLock cloud your account and developer application are registered with. EU / International covers everywhere except mainland China."
         }
       },
       "webhook": {
