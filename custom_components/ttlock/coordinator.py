@@ -1120,8 +1120,6 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
 
     async def lock(self) -> None:
         """Try to lock the lock."""
-        # Mark from the start of the call: the report confirming this command
-        # is stamped while the request is in flight.
         started = dt_util.utcnow()
         with lock_action(self):
             res = await self.api.lock(self.lock_id)
@@ -1131,8 +1129,6 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
 
     async def unlock(self) -> None:
         """Try to unlock the lock."""
-        # Mark from the start of the call: the report confirming this command
-        # is stamped while the request is in flight.
         started = dt_util.utcnow()
         with lock_action(self):
             res = await self.api.unlock(self.lock_id)
