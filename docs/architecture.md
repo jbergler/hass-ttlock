@@ -16,7 +16,7 @@ The integration talks to TTLock two ways:
 State reaches HA three ways, merged by `LockUpdateCoordinator`:
 
 1. **Polling** — `coordinator.py`, 15-minute interval. Each poll also fetches `lock/detail`, passage mode, and the gateway list, not just lock state.
-2. **Webhook push** — `webhook.py`, near-real-time. See its module docstring.
+2. **Webhook push** — `webhook.py`, near-real-time. See its module docstring. `SIGNAL_NEW_DATA` carries the records the lock state understands to the coordinator. A second pass then sends every record that parses, including failures and unknown types, on `SIGNAL_LOCK_ACTIVITY` to the event entities; that signal never touches lock state.
 3. **Local Bluetooth read** — serves the poll's state check when the lock is in range, and runs a 5-minute local refresh for locks the cloud cannot reach.
 
 **Don't** collapse the webhook path in favour of "just poll faster." **Don't** speed up polling to refresh the one value BLE already gives for free — a poll fetches more than lock state.
@@ -45,6 +45,8 @@ TTLock answers a rejected call — including a rejected token refresh — with H
 - `webhook.py` — receives TTLock's push notifications; see its module docstring.
 - `services.py` / `services.yaml` — custom service actions (passcodes, passage mode, autolock, records, etc.).
 - `diagnostics.py` — HA diagnostics export.
+- `event.py` — `LockActivityEvent`, one per lock: fires for each Lock activity from the webhook, unless it is older than the entry's maximum event age. Not a `BaseLockEntity`, because it follows the webhook rather than the coordinator and stays available when polling fails. It also fires `ttlock_lock_activity` on the event bus.
+- `logbook.py` — turns `ttlock_lock_activity` into a readable line under the lock in the Activity view, where Home Assistant shows only the event type of an event entity.
 - `lock.py`, `binary_sensor.py`, `sensor.py`, `switch.py` — entity platforms. `binary_sensor.py` includes both per-lock sensors (door sensor, passage mode) and `GatewaySensor` (per-gateway online/offline, from `GatewaysUpdateCoordinator`).
 - `brand/` — local copy of the icon assets also submitted to `home-assistant/brands`.
 - `translations/` — `en.json` is the source of truth; mirror its structure when adding new strings, don't auto-translate the other languages.

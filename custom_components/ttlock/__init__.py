@@ -40,6 +40,7 @@ PLATFORMS: list[Platform] = [
     Platform.SENSOR,
     Platform.BINARY_SENSOR,
     Platform.SWITCH,
+    Platform.EVENT,
 ]
 
 DETAIL_FILL_CONCURRENCY = 3

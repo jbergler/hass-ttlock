@@ -1,16 +1,18 @@
 from datetime import datetime, timedelta
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 import pytest
 
 from custom_components.ttlock.models import (
     AccessLevel,
+    ActivityType,
     Card,
     CardType,
     EpochMs,
     Features,
     Fingerprint,
     Lock,
+    LockActivity,
     LockSummary,
     OnOff,
     PassageModeConfig,
@@ -451,3 +453,218 @@ def test_a_passcode_record_can_have_no_username():
     )
 
     assert event.user is None
+
+
+# A literal copy of the agreed mapping, deliberately not derived from
+# the implementation: (record types, type when successful, method).
+ACTIVITY_ROWS: list[tuple[tuple[int, ...], str, str | None]] = [
+    ((1,), "unlocked", "app"),
+    ((4,), "unlocked", "passcode"),
+    ((7,), "unlocked", "card"),
+    ((8,), "unlocked", "fingerprint"),
+    ((9,), "unlocked", "wrist_strap"),
+    ((10,), "unlocked", "mechanical_key"),
+    ((12,), "unlocked", "gateway"),
+    ((46,), "unlocked", "button"),
+    ((49,), "unlocked", "hotel_card"),
+    ((50,), "unlocked", "high_temperature"),
+    ((55,), "unlocked", "key_fob"),
+    ((57,), "unlocked", "qr_code"),
+    ((63,), "unlocked", "passage_mode"),
+    ((67,), "unlocked", "face"),
+    ((75,), "unlocked", "app_authorization"),
+    ((76,), "unlocked", "remote_authorization"),
+    ((84, 85), "unlocked", "palm_vein"),
+    ((92,), "unlocked", "admin_passcode"),
+    ((11,), "locked", "app"),
+    ((33,), "locked", "fingerprint"),
+    ((34,), "locked", "passcode"),
+    ((35,), "locked", "card"),
+    ((36,), "locked", "mechanical_key"),
+    ((45,), "locked", "auto_lock"),
+    ((47,), "locked", "button"),
+    ((61,), "locked", "qr_code"),
+    ((69,), "locked", "face"),
+    ((86,), "locked", "palm_vein"),
+    ((51, 91), "unlock_failed", "card"),
+    ((58, 62), "unlock_failed", "qr_code"),
+    ((65,), "unlock_failed", None),
+    ((68, 71), "unlock_failed", "face"),
+    ((88,), "unlock_failed", "palm_vein"),
+    ((66,), "lock_failed", None),
+    ((30,), "door_closed", "door_sensor"),
+    ((31,), "door_opened", "door_sensor"),
+    ((32,), "door_opened", "inside_handle"),
+    ((64,), "door_left_open", None),
+    ((29, 44), "tamper", None),
+    ((48,), "lockout", None),
+    ((5, 6, 37, 42, 43, 52, 53, 54, 59, 60), "other", None),
+    ((77, 78, 79, 80, 81, 82, 83), "other", None),
+]
+ACTIVITY_MAPPING = [
+    (code, activity_type, method)
+    for codes, activity_type, method in ACTIVITY_ROWS
+    for code in codes
+]
+
+ACTIVITY_DESCRIPTIONS = {
+    5: "parking lock raised",
+    6: "parking lock lowered",
+    64: "door left open",
+    65: "failed to unlock",
+    66: "failed to lock",
+    75: "unlock by app authorization",
+    76: "unlock by remote authorization",
+    77: "first user verified, waiting for second user",
+    78: "first user verified, waiting for second user",
+    79: "first user verified, waiting for second user",
+    80: "first user verified, waiting for second user",
+    81: "first user verified, waiting for second user",
+    82: "first user verified, waiting for second user",
+    83: "first user verified, waiting for second user",
+    84: "unlock by palm vein",
+    85: "unlock by palm vein",
+    86: "lock by palm vein",
+    88: "unlock by palm vein failed, expired",
+    91: "unlock by IC card failed",
+    92: "unlock by admin passcode",
+}
+
+
+class TestLockActivity:
+    def _activity(self, **overrides) -> LockActivity:
+        return LockActivity.model_validate({**WEBHOOK_UNLOCK_10AM_UTC, **overrides})
+
+    def test_activity_types(self):
+        assert {str(member) for member in ActivityType} == {
+            "unlocked",
+            "locked",
+            "unlock_failed",
+            "lock_failed",
+            "door_opened",
+            "door_closed",
+            "door_left_open",
+            "tamper",
+            "lockout",
+            "other",
+        }
+
+    @pytest.mark.parametrize(("code", "expected", "method"), ACTIVITY_MAPPING)
+    def test_successful_record(self, code, expected, method):
+        activity = self._activity(recordType=code, success=1)
+
+        assert activity.success is True
+        assert activity.type == expected
+        assert activity.method == method
+        assert not activity.description.startswith("unknown")
+
+    @pytest.mark.parametrize(("code", "expected", "method"), ACTIVITY_MAPPING)
+    def test_failed_record(self, code, expected, method):
+        """A failure only changes the type of unlocked and locked records."""
+        failed = {"unlocked": "unlock_failed", "locked": "lock_failed"}
+
+        activity = self._activity(recordType=code, success=0)
+
+        assert activity.success is False
+        assert activity.type == failed.get(expected, expected)
+        assert activity.method == method
+
+    @pytest.mark.parametrize("success", [0, 1])
+    def test_unknown_record_type(self, success):
+        activity = self._activity(
+            recordType=9999, recordTypeFromLock=123, success=success
+        )
+
+        assert activity.type is ActivityType.other
+        assert activity.method is None
+        assert activity.record_type == 9999
+        assert activity.record_type_from_lock == 123
+        assert activity.description == "unknown record type 9999"
+
+    @pytest.mark.parametrize("code", range(77, 84))
+    @pytest.mark.parametrize("success", [0, 1])
+    def test_first_of_two_users_is_not_an_unlock(self, code, success):
+        activity = self._activity(recordType=code, success=success)
+
+        assert activity.type is ActivityType.other
+
+    @pytest.mark.parametrize(("code", "expected"), ACTIVITY_DESCRIPTIONS.items())
+    def test_description_of_types_the_lock_state_ignores(self, code, expected):
+        assert self._activity(recordType=code).description == expected
+
+    def test_description_is_shared_with_the_lock_state(self):
+        assert self._activity(recordType=8).description == "unlock by fingerprint"
+
+    @pytest.mark.parametrize("code", [4, 34])
+    def test_passcode_as_name_is_hidden(self, code):
+        activity = self._activity(recordType=code, username="123456")
+
+        assert activity.operator == "Unknown"
+        assert "123456" not in repr(activity)
+
+    def test_passcode_is_hidden_whatever_the_field_order(self):
+        record = {**WEBHOOK_UNLOCK_10AM_UTC, "username": "123456"}
+        del record["recordType"]
+
+        activity = LockActivity.model_validate({**record, "recordType": 4})
+
+        assert activity.operator == "Unknown"
+
+    @pytest.mark.parametrize(
+        ("code", "name"),
+        [(7, "123456"), (92, "123456"), (9999, "123456"), (4, "Person A"), (4, "123")],
+    )
+    def test_other_names_are_kept(self, code, name):
+        assert self._activity(recordType=code, username=name).operator == name
+
+    @pytest.mark.parametrize("code", [4, 7])
+    @pytest.mark.parametrize("name", ["", None])
+    def test_empty_name_is_none(self, code, name):
+        assert self._activity(recordType=code, username=name).operator is None
+
+    def test_optional_fields_can_be_missing(self):
+        record = {**WEBHOOK_UNLOCK_10AM_UTC}
+        record.pop("username")
+        record.pop("recordTypeFromLock", None)
+
+        activity = LockActivity.model_validate(record)
+
+        assert activity.operator is None
+        assert activity.record_type_from_lock is None
+
+    @pytest.mark.parametrize(
+        "field", ["lockId", "recordType", "success", "lockDate", "serverDate"]
+    )
+    def test_required_fields(self, field):
+        record = {**WEBHOOK_UNLOCK_10AM_UTC}
+        del record[field]
+
+        with pytest.raises(ValidationError):
+            LockActivity.model_validate(record)
+
+    def test_keyboard_pwd_does_not_survive_parsing(self):
+        activity = self._activity(recordType=4, keyboardPwd="86420975")
+
+        assert "86420975" not in repr(activity)
+        assert "86420975" not in activity.model_dump_json()
+        assert "86420975" not in str(vars(activity))
+        assert not activity.model_extra
+        assert not hasattr(activity, "keyboardPwd")
+
+    @pytest.mark.parametrize("seconds", [0, 90, -90])
+    def test_age(self, seconds):
+        """Negative when the lock's clock is ahead."""
+        activity = self._activity(
+            lockDate=1682244497000, serverDate=1682244497000 + seconds * 1000
+        )
+
+        assert activity.age == timedelta(seconds=seconds)
+
+    async def test_age_across_a_clock_change(self, hass):
+        """Clocks in Amsterdam went forward at 01:00 UTC on 26 March 2023."""
+        await hass.config.async_set_time_zone("Europe/Amsterdam")
+        change = 1679792400000
+
+        activity = self._activity(lockDate=change - 60_000, serverDate=change + 60_000)
+
+        assert activity.age == timedelta(minutes=2)

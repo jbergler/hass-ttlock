@@ -52,7 +52,16 @@ DEFAULT_SLOW_POLL_INTERVAL_HOURS = 6
 CONF_BLUETOOTH_ENABLED = "bluetooth_enabled"
 DEFAULT_BLUETOOTH_ENABLED = True
 
+# Lock activity older than this when it reached TTLock's server fires no event;
+# 0 accepts any age. Tunable via the same options flow.
+CONF_EVENT_MAX_AGE = "event_max_age"
+DEFAULT_EVENT_MAX_AGE_MINUTES = 60
+
 SIGNAL_NEW_DATA = f"{DOMAIN}.data_received"
+SIGNAL_LOCK_ACTIVITY = f"{DOMAIN}.lock_activity"
+
+# On Home Assistant's event bus, for logbook.py to describe.
+EVENT_LOCK_ACTIVITY = f"{DOMAIN}_lock_activity"
 
 DEVICE_LOGGER_PREFIX = f"{__package__}.device."
 

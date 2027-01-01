@@ -7,6 +7,7 @@ from unittest.mock import ANY, AsyncMock, patch
 
 from aiohttp.web import Request
 from multidict import MultiDict
+from pydantic import ValidationError
 import pytest
 from pytest_homeassistant.common import MockConfigEntry
 
@@ -15,11 +16,13 @@ from custom_components.ttlock.const import (
     CONF_WEBHOOK_STATUS,
     CONF_WEBHOOK_URL,
     DOMAIN,
+    SIGNAL_LOCK_ACTIVITY,
     SIGNAL_NEW_DATA,
 )
+from custom_components.ttlock.models import LockActivity, WebhookEvent
 from custom_components.ttlock.webhook import WebhookHandler
 from homeassistant.const import CONF_WEBHOOK_ID, EVENT_HOMEASSISTANT_STARTED
-from homeassistant.core import CoreState, HomeAssistant
+from homeassistant.core import CoreState, HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from .const import WEBHOOK_LOCK_10AM_UTC, WEBHOOK_UNLOCK_10AM_UTC
@@ -252,6 +255,200 @@ class TestHandleWebhook:
             await handler.handle_webhook(hass, "wh-id", _request(MultiDict()))
 
         mock_resolve.assert_not_called()
+
+
+class TestLockActivity:
+    """The second pass, which sends every record to the event entities."""
+
+    @pytest.fixture
+    def activities(self, hass: HomeAssistant) -> list[LockActivity]:
+        received: list[LockActivity] = []
+        async_dispatcher_connect(
+            hass, SIGNAL_LOCK_ACTIVITY, callback(lambda a: received.append(a))
+        )
+        return received
+
+    @pytest.fixture
+    def events(self, hass: HomeAssistant) -> list[WebhookEvent]:
+        received: list[WebhookEvent] = []
+        async_dispatcher_connect(
+            hass, SIGNAL_NEW_DATA, callback(lambda e: received.append(e))
+        )
+        return received
+
+    async def test_failed_record_is_sent(
+        self, hass: HomeAssistant, handler: WebhookHandler, activities
+    ):
+        record = {**WEBHOOK_UNLOCK_10AM_UTC, "success": 0}
+        request = _request(MultiDict({"records": json.dumps([record])}))
+        await handler.handle_webhook(hass, "wh-id", request)
+
+        assert [a.type for a in activities] == ["unlock_failed"]
+        assert activities[0].lock_id == record["lockId"]
+
+    @pytest.mark.parametrize(
+        ("code", "expected"), [(64, "door_left_open"), (9999, "other")]
+    )
+    async def test_type_unknown_to_the_lock_state_is_sent_as_activity_only(
+        self,
+        hass: HomeAssistant,
+        handler: WebhookHandler,
+        activities,
+        events,
+        caplog,
+        code,
+        expected,
+    ):
+        """The lock state still ignores these, with the warning it always gave."""
+        record = {**WEBHOOK_UNLOCK_10AM_UTC, "recordType": code}
+        request = _request(MultiDict({"records": json.dumps([record])}))
+        await handler.handle_webhook(hass, "wh-id", request)
+
+        assert [a.type for a in activities] == [expected]
+        assert events == []
+        warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warnings) == 1
+        assert "Ignoring unknown event type" in warnings[0].getMessage()
+
+    async def test_type_unknown_to_the_lock_state_does_not_resolve_setup_issue(
+        self, hass: HomeAssistant, handler: WebhookHandler, activities
+    ):
+        record = {**WEBHOOK_UNLOCK_10AM_UTC, "recordType": 64}
+        request = _request(MultiDict({"records": json.dumps([record])}))
+        with patch.object(handler, "async_resolve_setup_issue") as mock_resolve:
+            await handler.handle_webhook(hass, "wh-id", request)
+
+        assert len(activities) == 1
+        mock_resolve.assert_not_called()
+
+    async def test_state_and_setup_issue_come_before_activity(
+        self, hass: HomeAssistant, handler: WebhookHandler
+    ):
+        order: list[str] = []
+        async_dispatcher_connect(
+            hass,
+            SIGNAL_LOCK_ACTIVITY,
+            callback(lambda a: order.append(f"activity {a.type}")),
+        )
+        async_dispatcher_connect(
+            hass,
+            SIGNAL_NEW_DATA,
+            callback(lambda e: order.append(f"state {e.event.action.name}")),
+        )
+        request = _request(
+            MultiDict(
+                {
+                    "records": json.dumps(
+                        [WEBHOOK_LOCK_10AM_UTC, WEBHOOK_UNLOCK_10AM_UTC]
+                    )
+                }
+            )
+        )
+        with patch.object(
+            handler,
+            "async_resolve_setup_issue",
+            side_effect=lambda: order.append("resolved"),
+        ):
+            await handler.handle_webhook(hass, "wh-id", request)
+
+        assert order == [
+            "state lock",
+            "state unlock",
+            "resolved",
+            "activity locked",
+            "activity unlocked",
+        ]
+
+    @pytest.mark.parametrize(
+        "malformed",
+        [
+            "135790",
+            None,
+            {},
+            {**WEBHOOK_LOCK_10AM_UTC, "lockDate": None},
+            {**WEBHOOK_LOCK_10AM_UTC, "lockDate": 10**30},
+            {**WEBHOOK_LOCK_10AM_UTC, "lockDate": 10**20},
+        ],
+        ids=["string", "null", "empty", "no-date", "date-overflow", "out-of-range"],
+    )
+    async def test_malformed_record_does_not_stop_the_others(
+        self, hass: HomeAssistant, handler: WebhookHandler, activities, malformed
+    ):
+        batch = [WEBHOOK_LOCK_10AM_UTC, malformed, WEBHOOK_UNLOCK_10AM_UTC]
+        request = _request(MultiDict({"records": json.dumps(batch)}))
+        await handler.handle_webhook(hass, "wh-id", request)
+
+        assert [a.type for a in activities] == ["locked", "unlocked"]
+
+    async def test_records_around_invalid_json_are_sent(
+        self, hass: HomeAssistant, handler: WebhookHandler, activities
+    ):
+        data = MultiDict()
+        data.add("records", json.dumps([WEBHOOK_LOCK_10AM_UTC]))
+        data.add("records", "not-json")
+        data.add("records", json.dumps([WEBHOOK_UNLOCK_10AM_UTC]))
+        await handler.handle_webhook(hass, "wh-id", _request(data))
+
+        assert [a.type for a in activities] == ["locked", "unlocked"]
+
+    async def test_records_before_a_payload_that_is_not_a_list_are_sent(
+        self, hass: HomeAssistant, handler: WebhookHandler, activities, events
+    ):
+        """The state pass raises on it, as it always has, after sending these."""
+        data = MultiDict()
+        data.add("records", json.dumps([WEBHOOK_LOCK_10AM_UTC]))
+        data.add("records", "null")
+        with pytest.raises(TypeError):
+            await handler.handle_webhook(hass, "wh-id", _request(data))
+
+        assert len(events) == 1
+        assert [a.type for a in activities] == ["locked"]
+
+    async def test_no_secret_is_logged(
+        self, hass: HomeAssistant, handler: WebhookHandler, activities, caplog
+    ):
+        """The new pass logs nothing at all, at any level."""
+        caplog.set_level(logging.DEBUG)
+        malformed = [
+            {"keyboardPwd": "135790"},
+            {**WEBHOOK_UNLOCK_10AM_UTC, "username": ["135790"]},
+        ]
+        for record in malformed:
+            # These are only worth testing while the error quotes the passcode.
+            with pytest.raises(ValidationError, match="135790"):
+                LockActivity.model_validate(record)
+        batch = [
+            *malformed,
+            {
+                **WEBHOOK_UNLOCK_10AM_UTC,
+                "recordType": 4,
+                "keyboardPwd": "135790",
+                "username": "135790",
+            },
+        ]
+
+        request = _request(MultiDict({"records": json.dumps(batch)}))
+        await handler.handle_webhook(hass, "wh-id", request)
+
+        assert [a.operator for a in activities] == ["Unknown"]
+        # The opt-in debug line of the raw request is the state pass's, and older
+        # than lock activity. Everything else is checked, tracebacks included.
+        lines = [
+            caplog.handler.format(r)
+            for r in caplog.records
+            if not r.getMessage().startswith("Got webhook data")
+        ]
+        assert sum("Ignoring unknown event type" in line for line in lines) == 2
+        assert not any("135790" in line for line in lines)
+
+        caplog.clear()
+        handler._dispatch_activity(hass, batch)
+
+        assert len(activities) == 2
+        assert not [
+            r for r in caplog.records if r.name.startswith("custom_components.ttlock")
+        ]
+        assert "135790" not in caplog.text
 
 
 class TestPerLockLogging:

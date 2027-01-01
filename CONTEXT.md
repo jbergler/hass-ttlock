@@ -23,6 +23,10 @@ _Avoid_: guest lock, foreign lock
 How the authenticated account relates to a lock. Three values: `owner` (top administrator - also in `v3/lock/list`); `authorized` (holds a common ekey with `keyRight=1`, operationally equivalent to `owner` for every REST endpoint the integration uses); `member` (common ekey with `keyRight=0` - may read state and lock/unlock if the admin left remote unlock on, but cannot read `lock/detail` so has no BLE, and cannot run any admin-only service). Mapped in `models.AccessLevel`; drives entity creation, service gating, and the `shared_lock_*` translation keys.
 _Avoid_: permission, role
 
+**Lock activity**:
+A record TTLock reported about a lock through the webhook: an unlock, a lock, a failure, a door change, an alarm, or a type the integration doesn't recognise. Each one fires the lock's event entity once, unless it was too old when it reached TTLock. It is what the lock said happened, as opposed to a state the integration inferred (such as an auto-lock assumed from a timer), which is never Lock activity.
+_Avoid_: event (ambiguous with HA's own events and event entities), state change
+
 **Debug capture**:
 Always-on recording of a single lock's raw TTLock traffic (API request/response bodies, inbound webhook events) into a small bounded in-memory buffer, surfaced through diagnostics. Not opt-in and not tied to any logger's level — see `docs/adr/0001-per-lock-debug-capture-via-logger-hierarchy.md`.
 _Avoid_: debug logging (HA's own general, per-integration mechanism — Debug capture is per-lock, always-on, and diagnostics-facing), trace
