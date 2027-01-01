@@ -1,7 +1,7 @@
 """Models for parsing the TTLock API data."""
 
-from datetime import datetime
-from enum import Enum, IntEnum, IntFlag, auto
+from datetime import datetime, timedelta
+from enum import Enum, IntEnum, IntFlag, StrEnum, auto
 from typing import Any, ClassVar, NamedTuple
 
 from pydantic import (
@@ -631,6 +631,13 @@ def looks_like_passcode(name: str) -> bool:
     return name.isdecimal() and 4 <= len(name) <= 9
 
 
+def hide_passcode(name: str | None, event: Event | None) -> str | None:
+    """Drop a passcode the cloud sent as the name of the one who typed it."""
+    if name and event is not None and event.is_passcode and looks_like_passcode(name):
+        return UNKNOWN_OPERATOR
+    return name
+
+
 class WebhookEvent(BaseModel):
     """Event from the API (via webhook)."""
 
@@ -649,15 +656,7 @@ class WebhookEvent(BaseModel):
     @classmethod
     def _hide_passcode(cls, user: str | None, info: ValidationInfo) -> str | None:
         """Drop a passcode the cloud sent as the name of the one who typed it."""
-        event = info.data.get("event")
-        if (
-            user
-            and event is not None
-            and event.is_passcode
-            and looks_like_passcode(user)
-        ):
-            return UNKNOWN_OPERATOR
-        return user
+        return hide_passcode(user, info.data.get("event"))
 
     @property
     def state(self) -> LockState:
@@ -676,6 +675,186 @@ class WebhookEvent(BaseModel):
         if self.success and self.event.action == Action.open:
             return LockState(sensorState=SensorState.opened)
         return LockState(sensorState=None)
+
+
+class ActivityType(StrEnum):
+    """What happened, as an event entity's event type."""
+
+    unlocked = "unlocked"
+    locked = "locked"
+    unlock_failed = "unlock_failed"
+    lock_failed = "lock_failed"
+    door_opened = "door_opened"
+    door_closed = "door_closed"
+    door_left_open = "door_left_open"
+    tamper = "tamper"
+    lockout = "lockout"
+    other = "other"
+
+
+class ActivityInfo(NamedTuple):
+    """How a record type is reported as lock activity."""
+
+    type: ActivityType
+    method: str | None
+    # Only for record types Event.EVENTS does not describe.
+    description: str | None = None
+
+
+# Meanings follow TTLock's record type page, not the names in RecordType, which
+# are misleading for some codes: 77-83 are the first of two people verifying,
+# not an unlock.
+# https://euopen.ttlock.com/document/doc?urlName=cloud/lockRecord/recordTypeFromCloudEn.html
+ACTIVITIES: dict[int, ActivityInfo] = {
+    1: ActivityInfo(ActivityType.unlocked, "app"),
+    4: ActivityInfo(ActivityType.unlocked, "passcode"),
+    5: ActivityInfo(ActivityType.other, None, "parking lock raised"),
+    6: ActivityInfo(ActivityType.other, None, "parking lock lowered"),
+    7: ActivityInfo(ActivityType.unlocked, "card"),
+    8: ActivityInfo(ActivityType.unlocked, "fingerprint"),
+    9: ActivityInfo(ActivityType.unlocked, "wrist_strap"),
+    10: ActivityInfo(ActivityType.unlocked, "mechanical_key"),
+    11: ActivityInfo(ActivityType.locked, "app"),
+    12: ActivityInfo(ActivityType.unlocked, "gateway"),
+    29: ActivityInfo(ActivityType.tamper, None),
+    30: ActivityInfo(ActivityType.door_closed, "door_sensor"),
+    31: ActivityInfo(ActivityType.door_opened, "door_sensor"),
+    32: ActivityInfo(ActivityType.door_opened, "inside_handle"),
+    33: ActivityInfo(ActivityType.locked, "fingerprint"),
+    34: ActivityInfo(ActivityType.locked, "passcode"),
+    35: ActivityInfo(ActivityType.locked, "card"),
+    36: ActivityInfo(ActivityType.locked, "mechanical_key"),
+    37: ActivityInfo(ActivityType.other, None),
+    42: ActivityInfo(ActivityType.other, None),
+    43: ActivityInfo(ActivityType.other, None),
+    44: ActivityInfo(ActivityType.tamper, None),
+    45: ActivityInfo(ActivityType.locked, "auto_lock"),
+    46: ActivityInfo(ActivityType.unlocked, "button"),
+    47: ActivityInfo(ActivityType.locked, "button"),
+    48: ActivityInfo(ActivityType.lockout, None),
+    49: ActivityInfo(ActivityType.unlocked, "hotel_card"),
+    50: ActivityInfo(ActivityType.unlocked, "high_temperature"),
+    51: ActivityInfo(ActivityType.unlock_failed, "card"),
+    52: ActivityInfo(ActivityType.other, None),
+    53: ActivityInfo(ActivityType.other, None),
+    54: ActivityInfo(ActivityType.other, None),
+    55: ActivityInfo(ActivityType.unlocked, "key_fob"),
+    57: ActivityInfo(ActivityType.unlocked, "qr_code"),
+    58: ActivityInfo(ActivityType.unlock_failed, "qr_code"),
+    59: ActivityInfo(ActivityType.other, None),
+    60: ActivityInfo(ActivityType.other, None),
+    61: ActivityInfo(ActivityType.locked, "qr_code"),
+    62: ActivityInfo(ActivityType.unlock_failed, "qr_code"),
+    63: ActivityInfo(ActivityType.unlocked, "passage_mode"),
+    64: ActivityInfo(ActivityType.door_left_open, None, "door left open"),
+    65: ActivityInfo(ActivityType.unlock_failed, None, "failed to unlock"),
+    66: ActivityInfo(ActivityType.lock_failed, None, "failed to lock"),
+    67: ActivityInfo(ActivityType.unlocked, "face"),
+    68: ActivityInfo(ActivityType.unlock_failed, "face"),
+    69: ActivityInfo(ActivityType.locked, "face"),
+    71: ActivityInfo(ActivityType.unlock_failed, "face"),
+    75: ActivityInfo(
+        ActivityType.unlocked, "app_authorization", "unlock by app authorization"
+    ),
+    76: ActivityInfo(
+        ActivityType.unlocked, "remote_authorization", "unlock by remote authorization"
+    ),
+    77: ActivityInfo(
+        ActivityType.other, None, "first user verified, waiting for second user"
+    ),
+    78: ActivityInfo(
+        ActivityType.other, None, "first user verified, waiting for second user"
+    ),
+    79: ActivityInfo(
+        ActivityType.other, None, "first user verified, waiting for second user"
+    ),
+    80: ActivityInfo(
+        ActivityType.other, None, "first user verified, waiting for second user"
+    ),
+    81: ActivityInfo(
+        ActivityType.other, None, "first user verified, waiting for second user"
+    ),
+    82: ActivityInfo(
+        ActivityType.other, None, "first user verified, waiting for second user"
+    ),
+    83: ActivityInfo(
+        ActivityType.other, None, "first user verified, waiting for second user"
+    ),
+    84: ActivityInfo(ActivityType.unlocked, "palm_vein", "unlock by palm vein"),
+    85: ActivityInfo(ActivityType.unlocked, "palm_vein", "unlock by palm vein"),
+    86: ActivityInfo(ActivityType.locked, "palm_vein", "lock by palm vein"),
+    88: ActivityInfo(
+        ActivityType.unlock_failed, "palm_vein", "unlock by palm vein failed, expired"
+    ),
+    91: ActivityInfo(ActivityType.unlock_failed, "card", "unlock by IC card failed"),
+    92: ActivityInfo(
+        ActivityType.unlocked, "admin_passcode", "unlock by admin passcode"
+    ),
+}
+
+
+class LockActivity(BaseModel):
+    """A record TTLock pushed to the webhook, whatever its type or outcome.
+
+    Kept apart from WebhookEvent, which drives the lock state and so rejects
+    record types it does not know. keyboardPwd is deliberately not a field, so
+    the passcode is dropped at parsing.
+    """
+
+    lock_id: int = Field(..., alias="lockId")
+    # Must stay above operator, whose validator reads it.
+    record_type: int = Field(..., alias="recordType")
+    record_type_from_lock: int | None = Field(None, alias="recordTypeFromLock")
+    success: bool
+    operator: str | None = Field(None, alias="username")
+    lock_time: EpochMs = Field(..., alias="lockDate")
+    server_time: EpochMs = Field(..., alias="serverDate")
+
+    @field_validator("operator")
+    @classmethod
+    def _clean_operator(cls, operator: str | None, info: ValidationInfo) -> str | None:
+        """Hide a passcode sent as the name, and treat an empty name as none."""
+        record_type = info.data.get("record_type")
+        event = None if record_type is None else Event(record_type)
+        return hide_passcode(operator, event) or None
+
+    @property
+    def type(self) -> ActivityType:
+        """What happened."""
+        info = ACTIVITIES.get(self.record_type)
+        if info is None:
+            return ActivityType.other
+        if not self.success:
+            if info.type is ActivityType.unlocked:
+                return ActivityType.unlock_failed
+            if info.type is ActivityType.locked:
+                return ActivityType.lock_failed
+        return info.type
+
+    @property
+    def method(self) -> str | None:
+        """How it happened, if the record type says."""
+        info = ACTIVITIES.get(self.record_type)
+        return info.method if info else None
+
+    @property
+    def description(self) -> str:
+        """A description of the record type."""
+        if event := Event.EVENTS.get(self.record_type):
+            return event.description
+        info = ACTIVITIES.get(self.record_type)
+        if info and info.description:
+            return info.description
+        return f"unknown record type {self.record_type}"
+
+    @property
+    def age(self) -> timedelta:
+        """How old the record was when it reached TTLock's server.
+
+        Negative if the lock's clock is ahead. Compared in UTC: subtracting
+        local times is an hour out when they straddle a clock change.
+        """
+        return dt_util.as_utc(self.server_time) - dt_util.as_utc(self.lock_time)
 
 
 class Features(IntFlag):

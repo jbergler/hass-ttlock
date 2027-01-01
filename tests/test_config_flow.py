@@ -8,6 +8,7 @@ from pytest_homeassistant.common import MockConfigEntry
 from custom_components.ttlock.api import TTLockAuthImplementation
 from custom_components.ttlock.const import (
     CONF_BLUETOOTH_ENABLED,
+    CONF_EVENT_MAX_AGE,
     CONF_POLL_INTERVAL,
     CONF_REGION,
     CONF_SLOW_POLL_INTERVAL,
@@ -138,6 +139,33 @@ async def test_options_flow_can_disable_bluetooth(hass: HomeAssistant):
 
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert entry.options[CONF_BLUETOOTH_ENABLED] is False
+
+
+@pytest.mark.parametrize(
+    ("user_input", "saved"),
+    [({CONF_EVENT_MAX_AGE: 90.0}, 90), ({CONF_EVENT_MAX_AGE: 0}, 0), ({}, 60)],
+    ids=["float", "no-limit", "default"],
+)
+async def test_options_flow_saves_event_max_age(
+    hass: HomeAssistant, user_input: dict[str, float], saved: int
+):
+    entry = MockConfigEntry(domain=DOMAIN)
+    entry.add_to_hass(hass)
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {
+            CONF_POLL_INTERVAL: 30,
+            CONF_SLOW_POLL_INTERVAL: 6,
+            CONF_BLUETOOTH_ENABLED: True,
+            **user_input,
+        },
+    )
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options[CONF_EVENT_MAX_AGE] == saved
+    assert isinstance(entry.options[CONF_EVENT_MAX_AGE], int)
 
 
 async def test_options_flow_shows_webhook_url(hass: HomeAssistant):

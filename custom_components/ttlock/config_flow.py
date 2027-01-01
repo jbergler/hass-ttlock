@@ -34,12 +34,14 @@ from homeassistant.helpers.selector import (
 from .api import ErrcodeKind, classify_errcode
 from .const import (
     CONF_BLUETOOTH_ENABLED,
+    CONF_EVENT_MAX_AGE,
     CONF_POLL_INTERVAL,
     CONF_REGION,
     CONF_SLOW_POLL_INTERVAL,
     CONF_UID,
     CONF_WEBHOOK_URL,
     DEFAULT_BLUETOOTH_ENABLED,
+    DEFAULT_EVENT_MAX_AGE_MINUTES,
     DEFAULT_POLL_INTERVAL_MINUTES,
     DEFAULT_REGION,
     DEFAULT_SLOW_POLL_INTERVAL_HOURS,
@@ -185,26 +187,27 @@ class TTLockAuthFlowHandler(
     @staticmethod
     @callback
     def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
-        """Get the options flow for polling cadence and Bluetooth."""
+        """Get the options flow for polling cadence, Bluetooth and events."""
         return TTLockOptionsFlow()
 
 
 class TTLockOptionsFlow(OptionsFlow):
-    """Let users tune how the integration reaches their locks.
+    """Let users tune how the integration reaches and reports on their locks.
 
-    Three knobs, all global to the account entry: the fast poll interval
+    Four knobs, all global to the account entry: the fast poll interval
     that re-verifies lock state, the slow interval that governs how often
-    detail/passage/gateway data is re-fetched (see coordinator.py), and
-    whether locks may be read over Bluetooth at all. Defaults are gentle
-    because webhooks carry real-time changes; users whose webhooks are
+    detail/passage/gateway data is re-fetched (see coordinator.py), whether
+    locks may be read over Bluetooth at all, and how old lock activity may be
+    before it no longer fires an event (see event.py). Polling defaults are
+    gentle because webhooks carry real-time changes; users whose webhooks are
     unreliable can dial the fast interval back down. Changing any of them
-    reloads the entry so new coordinators pick the values up.
+    reloads the entry so new coordinators and entities pick the values up.
     """
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Manage the polling and Bluetooth options."""
+        """Manage the polling, Bluetooth and event options."""
         if user_input is not None:
             return self.async_create_entry(data=user_input)
 
@@ -259,6 +262,23 @@ class TTLockOptionsFlow(OptionsFlow):
                             CONF_BLUETOOTH_ENABLED, DEFAULT_BLUETOOTH_ENABLED
                         ),
                     ): BooleanSelector(),
+                    vol.Required(
+                        CONF_EVENT_MAX_AGE,
+                        default=options.get(
+                            CONF_EVENT_MAX_AGE, DEFAULT_EVENT_MAX_AGE_MINUTES
+                        ),
+                    ): vol.All(
+                        NumberSelector(
+                            NumberSelectorConfig(
+                                min=0,
+                                max=43200,
+                                step=1,
+                                unit_of_measurement="minutes",
+                                mode=NumberSelectorMode.BOX,
+                            )
+                        ),
+                        vol.Coerce(int),
+                    ),
                 }
             ),
             description_placeholders={"webhook_url": webhook_url},

@@ -18,6 +18,7 @@ Home Assistant integration for TTLock-based locks. It uses the TTLock cloud for 
 - See gateway status and signal strength
 - Manage passage mode, autolock, passcodes, IC cards, and fingerprints
 - View lock records, the last operator, and the last trigger
+- Run automations on lock activity, including failed unlocks and alarms
 
 Bluetooth reads are local, but Bluetooth control is not supported. Locking and unlocking still need a working cloud route through a TTLock gateway or the lock's built-in Wi-Fi.
 
@@ -29,7 +30,7 @@ Bluetooth reads are local, but Bluetooth control is not supported. Locking and u
 | Cloud polling | Checks lock state and refreshes lock details | State every 30 minutes and details every 6 hours by default |
 | Bluetooth | Reads lock, battery, and supported door state directly | During state checks, plus every 5 minutes for a lock with no cloud route |
 
-The polling intervals and Bluetooth setting are under **Settings > Devices & services > TTLock > Configure**. Webhooks are still the fastest update path for locks with a gateway or built-in Wi-Fi.
+The polling intervals, Bluetooth setting, and maximum event age are under **Settings > Devices & services > TTLock > Configure**. Webhooks are still the fastest update path for locks with a gateway or built-in Wi-Fi.
 
 ## What you need
 
@@ -106,10 +107,77 @@ Entities appear only when the lock supports the feature.
 - Lock battery and door-sensor battery
 - Door state
 - Last operator and last trigger
+- [Lock activity](#lock-activity) event, for every lock
 - Passage mode
 - Autolock and lock sound
 - Gateway status
 - Gateway Signal and Bluetooth Signal diagnostic sensors, disabled by default
+
+## Lock activity
+
+Each lock has an event entity, such as `event.front_door_activity`. It fires once for every record TTLock sends about the lock, including failures, alarms, and the same person unlocking twice in a row.
+
+It needs a [working webhook](#changes-appear-only-after-a-poll). Polling and Bluetooth never fire it, and records sent while Home Assistant is down are not filled in later. It may stay empty on a Shared lock, because TTLock ties notifications to the lock's administrator.
+
+The `event_type` attribute says what happened:
+
+| Event type | Meaning |
+|---|---|
+| `unlocked`, `locked` | The lock was unlocked or locked |
+| `unlock_failed`, `lock_failed` | An attempt to unlock or lock failed |
+| `door_opened`, `door_closed` | The door was opened or closed |
+| `door_left_open` | The door was left open |
+| `tamper` | The lock raised a tamper alert |
+| `lockout` | The lock blocked itself, for example after several wrong codes |
+| `other` | Anything else, including record types the integration does not know |
+
+Which of these you get depends on the lock. TTLock does not document which failures are sent, so do not rely on `unlock_failed` until you have seen it work on yours.
+
+The other attributes give the details:
+
+| Attribute | Meaning |
+|---|---|
+| `method` | How it was done, such as `fingerprint`, `passcode`, `card`, `app`, or `auto_lock`. Empty when the record does not say |
+| `operator` | The name TTLock gives for the person, if any |
+| `success` | Whether TTLock marked the record as successful |
+| `description` | A short description of the record |
+| `lock_time` | When it happened, by the lock's clock |
+| `server_time` | When the record reached TTLock |
+| `record_type`, `record_type_from_lock` | TTLock's own codes, useful for `other` |
+
+TTLock's passcode field is never included. `operator` is whatever name TTLock sends: if it sends a code as the name, the code is hidden only on records of unlocking or locking by passcode.
+
+### Late records
+
+A lock that was out of contact can send old records when it reconnects. Records that were already more than 60 minutes old when they reached TTLock do not fire the event. Change **Maximum event age** under **Settings > Devices & services > TTLock > Configure**, or set it to 0 to accept records of any age.
+
+The age is worked out from the lock's clock. If events are missing, check that the lock's time is right.
+
+### Example automation
+
+This sends a notification for a failed unlock, a lockout, or a tamper alert:
+
+```yaml
+alias: Front door alert
+triggers:
+  - trigger: state
+    entity_id: event.front_door_activity
+    not_from: unavailable
+    not_to: unavailable
+conditions:
+  - condition: template
+    value_template: >-
+      {{ trigger.to_state.attributes.event_type
+         in ['unlock_failed', 'lockout', 'tamper'] }}
+actions:
+  - action: persistent_notification.create
+    data:
+      title: Front door
+      message: "{{ trigger.to_state.attributes.description }}"
+mode: queued
+```
+
+The entity's state is the time of the last event, so the trigger runs for every event, even when two are the same. Keep `not_from: unavailable`: Home Assistant restores the last event after a reload, and without this line the automation would run for it again. `mode: queued` handles events that arrive close together.
 
 ## Actions
 

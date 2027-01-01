@@ -6,6 +6,11 @@ whenever a lock/passcode event happens. WebhookHandler.handle_webhook parses
 the payload into WebhookEvent models and dispatches SIGNAL_NEW_DATA, which
 LockUpdateCoordinator._process_webhook_data (coordinator.py) listens for.
 
+A second pass over the same records parses each into a LockActivity and
+dispatches SIGNAL_LOCK_ACTIVITY, which the event entities (event.py) listen
+for. It includes the failures and record types the lock state ignores, and it
+runs last so the state is up to date when an automation reacts to the event.
+
 TTLock's console accepts one callback URL per developer application
 (client_id), not per TTLock account, but each config entry is one account
 login - so config entries sharing a client_id must share one webhook
@@ -46,11 +51,12 @@ from .const import (
     CONF_WEBHOOK_STATUS,
     CONF_WEBHOOK_URL,
     DOMAIN,
+    SIGNAL_LOCK_ACTIVITY,
     SIGNAL_NEW_DATA,
     TO_REDACT,
     get_device_logger,
 )
-from .models import WebhookEvent
+from .models import LockActivity, WebhookEvent
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -382,7 +388,32 @@ class WebhookHandler:
         self, hass: HomeAssistant, webhook_id: str, request: Request
     ) -> None:
         """Handle webhook callback."""
+        records: list[Any] = []
+        try:
+            await self._dispatch_state(hass, request, records)
+        finally:
+            # Even if a later part of the payload was bad: the records before
+            # it have already reached the lock state.
+            self._dispatch_activity(hass, records)
 
+    def _dispatch_activity(self, hass: HomeAssistant, records: list[Any]) -> None:
+        """Send each record that parses as lock activity, in arrival order."""
+        for record in records:
+            try:
+                activity = LockActivity.model_validate(record)
+            except (OSError, OverflowError, TypeError, ValueError):
+                # Say nothing here: the error quotes the record, which can hold
+                # a passcode. _dispatch_state has already warned about most.
+                continue
+            async_dispatcher_send(hass, SIGNAL_LOCK_ACTIVITY, activity)
+
+    async def _dispatch_state(
+        self, hass: HomeAssistant, request: Request, seen: list[Any]
+    ) -> None:
+        """Send each record the lock state understands.
+
+        Adds every decoded record to `seen`, understood or not.
+        """
         success = False
         try:
             # {'lockId': ['7252408'], 'notifyType': ['1'], 'records': ['[{"lockId":7252408,"electricQuantity":93,"serverDate":1680810180029,"recordTypeFromLock":17,"recordType":7,"success":1,"lockMac":"16:72:4C:CC:01:C4","keyboardPwd":"<digits>","lockDate":1680810186000,"username":"Jonas"}]'], 'admin': ['jonas@lemon.nz'], 'lockMac': ['16:72:4C:CC:01:C4']}
@@ -407,6 +438,7 @@ class WebhookHandler:
                         logger.exception("Exception parsing webhook data")
                         continue
                     for record in records:
+                        seen.append(record)
                         try:
                             event = WebhookEvent.model_validate(record)
                         except (OSError, OverflowError, TypeError, ValueError):
