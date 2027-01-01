@@ -24,7 +24,7 @@
           "username": "Username"
         },
         "data_description": {
-          "region": "The TTLock cloud your account and developer app are registered with. EU / International covers everywhere except mainland China."
+          "region": "The TTLock cloud your account and developer application are registered with. EU / International covers everywhere except mainland China."
         }
       },
       "webhook": {

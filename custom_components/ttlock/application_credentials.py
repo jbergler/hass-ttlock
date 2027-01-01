@@ -16,7 +16,7 @@ def _region_for_auth_domain(hass: HomeAssistant, auth_domain: str) -> str:
     application_credentials rebuilds the implementation from the credential
     alone - it passes no config entry and no region - so region is read back
     from the entry that uses this credential (region is 1:1 with a TTLock
-    developer app / clientId). Entries created before region support, and
+    developer application / clientId). Entries created before region support, and
     credentials with no entry yet (mid config-flow), default to EU.
     """
     for entry in hass.config_entries.async_entries(DOMAIN):

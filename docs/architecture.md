@@ -28,7 +28,7 @@ TTLock answers a rejected call — including a rejected token refresh — with H
 - `TTLockAuthImplementation._async_refresh_token` raises `OAuth2TokenRequestReauthError` (credential errcode) or `OAuth2TokenRequestTransientError` (any other) instead of merging the error body into the stored token.
 - `TTLockApi._parse_resp` raises `AuthFailed` (a `RequestFailed` that is also a `ConfigEntryAuthFailed`) for credential errcodes on any other call.
 - Setup and both coordinators let `ConfigEntryAuthFailed` through un-wrapped, so HA starts reauth and the coordinator stops polling with the dead token. **Don't** add a catch-all that swallows it.
-- `config_flow.py`'s reauth reuses the entry's own developer app and region and only replaces the token; it aborts if the login belongs to a different TTLock account (`uid`).
+- `config_flow.py`'s reauth reuses the entry's own developer application and region and only replaces the token; it aborts if the login belongs to a different TTLock account (`uid`).
 
 ## File map
 

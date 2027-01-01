@@ -16,7 +16,10 @@ from homeassistant.config_entries import (
 )
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME, CONF_WEBHOOK_ID
 from homeassistant.core import callback
-from homeassistant.exceptions import UnknownImplementationError
+from homeassistant.exceptions import (
+    ImplementationUnavailableError,
+    UnknownImplementationError,
+)
 from homeassistant.helpers import config_entry_oauth2_flow
 from homeassistant.helpers.selector import (
     BooleanSelector,
@@ -65,10 +68,11 @@ class TTLockAuthFlowHandler(
     async def async_step_reauth_confirm(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Confirm, then log in again with the entry's own developer app and region.
+        """Confirm, then log in again with the entry's developer application.
 
-        Both stay fixed: the webhook group is keyed by the developer app's
-        client_id (see webhook.py), and the region is baked into the entry.
+        The developer application and region stay fixed: the webhook group is
+        keyed by its client_id (see webhook.py), and the region is baked into
+        the entry.
         """
         if user_input is None:
             return self.async_show_form(step_id="reauth_confirm")
@@ -81,6 +85,8 @@ class TTLockAuthFlowHandler(
             )
         except UnknownImplementationError:
             return self.async_abort(reason="missing_configuration")
+        except ImplementationUnavailableError:
+            return self.async_abort(reason="oauth_implementation_unavailable")
         self._region = entry.data.get(CONF_REGION, DEFAULT_REGION)
         return await self.async_step_auth()
 
@@ -125,7 +131,7 @@ class TTLockAuthFlowHandler(
     async def async_oauth_create_entry(self, data: dict[str, Any]) -> ConfigFlowResult:
         """Resolve the webhook id then let the user copy the URL before creating.
 
-        Entries sharing one client_id's developer app also share one webhook
+        Entries sharing one client_id's developer application also share one webhook
         registration (see webhook.py), so if a sibling entry already exists
         under this flow's client_id, adopt its webhook_id up front - setup's
         _resolve_group_webhook_id would reconcile it anyway, and showing the

@@ -144,7 +144,9 @@ class TTLockAuthImplementation(
                 request_info=RequestInfo(
                     URL(self.token_url), "POST", CIMultiDictProxy(CIMultiDict())
                 ),
-                status=HTTPStatus.OK,
+                # RFC 6749 §5.2: a rejected token request is a 400; TTLock
+                # sends HTTP 200 with an errcode body instead.
+                status=HTTPStatus.BAD_REQUEST,
                 message=f"TTLock rejected the token refresh: errcode={errcode}, "
                 f"errmsg={new_token.get('errmsg')}",
                 domain=self.service_domain,

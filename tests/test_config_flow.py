@@ -22,6 +22,7 @@ from homeassistant.components.application_credentials import (
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME, CONF_WEBHOOK_ID
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.exceptions import ImplementationUnavailableError
 from homeassistant.helpers.network import NoURLAvailableError
 from homeassistant.setup import async_setup_component
 
@@ -278,7 +279,7 @@ async def _reauth_to_auth_form(
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
     assert result["type"] is FlowResultType.FORM
     assert result["step_id"] == "auth"
-    # Region is tied to the entry's developer app - not the user's to change.
+    # Region is tied to the entry's developer application - not the user's to change.
     schema = result["data_schema"]
     assert schema is not None
     assert CONF_REGION not in schema.schema
@@ -354,7 +355,7 @@ async def test_reauth_wrong_password_shows_the_login_form_again(hass: HomeAssist
 
 
 async def test_reauth_aborts_when_the_credential_is_gone(hass: HomeAssistant):
-    """Without the entry's developer app there is nothing to log in against."""
+    """Without the entry's developer application there is nothing to log in against."""
     assert await async_setup_component(hass, "application_credentials", {})
     entry = MockConfigEntry(
         domain=DOMAIN,
@@ -367,3 +368,26 @@ async def test_reauth_aborts_when_the_credential_is_gone(hass: HomeAssistant):
 
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "missing_configuration"
+
+
+async def test_reauth_aborts_when_the_provider_is_unavailable(
+    hass: HomeAssistant,
+):
+    """A provider outage aborts reauth instead of crashing the flow."""
+    assert await async_setup_component(hass, "application_credentials", {})
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={"auth_implementation": "mocked", "token": TOKEN},
+    )
+    entry.add_to_hass(hass)
+
+    with patch(
+        "custom_components.ttlock.config_flow."
+        "config_entry_oauth2_flow.async_get_config_entry_implementation",
+        side_effect=ImplementationUnavailableError(),
+    ):
+        result = await entry.start_reauth_flow(hass)
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "oauth_implementation_unavailable"
