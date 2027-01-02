@@ -987,7 +987,16 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
                 # A closed door says nothing about the bolt: keep the last
                 # known state. A pending auto-lock timer still covers the
                 # unlocked case, and the next poll or lock event corrects it.
-        self.async_set_updated_data(new_data)
+
+        if not self.last_update_success:
+            # The lock is back, and a rejected token may have ended the polls.
+            self.async_set_updated_data(new_data)
+            return
+
+        # Otherwise not that way: it cancels a read that waits for the
+        # debounce, and puts off the poll.
+        self.data = new_data
+        self.async_update_listeners()
 
     def _is_stale_report(self, event: WebhookEvent) -> bool:
         """Whether a report came too late to be applied.
