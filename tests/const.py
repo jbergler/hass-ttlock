@@ -1,5 +1,10 @@
 """Dummy data for tests."""
 
+from datetime import timedelta
+
+from custom_components.ttlock.models import WebhookEvent
+from homeassistant.util import dt as dt_util
+
 # The lock the Bluetooth-presence tests advertise as. Matches BASIC_LOCK_DETAILS
 # below so a single lock is consistent across cloud and BLE fixtures.
 MOCK_LOCK_MAC = "16:72:4C:CC:01:C4"
@@ -220,3 +225,19 @@ WEBHOOK_SENSOR_CLOSE = {
     "username": "test",
     "success": 1,
 }
+
+
+def webhook_event(payload: dict, *, made: timedelta = timedelta(0)) -> WebhookEvent:
+    """The payload as a report uploaded now, and made this long from now.
+
+    The payloads above keep a fixed date, which is older than anything a test
+    reads from the lock. In whole seconds, like the dates locks send.
+    """
+    now = int(dt_util.utcnow().timestamp())
+    return WebhookEvent.model_validate(
+        {
+            **payload,
+            "lockDate": (now + int(made.total_seconds())) * 1000,
+            "serverDate": now * 1000,
+        }
+    )

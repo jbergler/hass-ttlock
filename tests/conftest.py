@@ -199,9 +199,11 @@ async def coordinator(hass, api):
         hasGateway=1,
         userType="110301",
     )
-    return LockUpdateCoordinator(
+    coordinator = LockUpdateCoordinator(
         hass, config_entry, api, summary, LockTrafficCapture(), LockStateStore(hass)
     )
+    yield coordinator
+    await coordinator.async_shutdown()
 
 
 class MockApiData(NamedTuple):

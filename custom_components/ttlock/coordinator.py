@@ -18,7 +18,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timedelta
 import logging
-from typing import TypeGuard
+from typing import Literal, TypeGuard
 
 from aiohttp import ClientResponseError
 
@@ -56,6 +56,7 @@ from .const import (
 )
 from .models import (
     AccessLevel,
+    Action,
     Features,
     Gateway,
     GatewayLink,
@@ -92,6 +93,17 @@ LOCAL_REFRESH_INTERVAL = timedelta(minutes=5)
 # absent after this many consecutive failed checks - see
 # LockUpdateCoordinator._check_for_sensor.
 SENSOR_ABSENT_AFTER_FAILURES = 3
+
+type Part = Literal["bolt", "door"]
+
+
+def _part_for_action(action: Action) -> Part | None:
+    """Return which part of the lock an event action reports on."""
+    if action in (Action.lock, Action.unlock):
+        return "bolt"
+    if action in (Action.close, Action.open):
+        return "door"
+    return None
 
 
 @dataclass
@@ -372,6 +384,12 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
         # any - kept so a newer unlock (or unload) can cancel it.
         self._auto_lock_task: asyncio.Task | None = None
 
+        # Newest report seen about each part, by the lock's clock, and when we
+        # last read or set that part's state, by ours - see _is_stale_report.
+        # Both are in-memory, so a restart forgets the order.
+        self._newest_report: dict[Part, datetime] = {}
+        self._last_state_read: dict[Part, datetime] = {}
+
         # Slow-tier cadence and its per-call "last fetched" gates. Only lock
         # state is re-verified every poll; detail/passage/gateway fetches run
         # at most once per _slow_interval (see _async_update_data). Timestamps
@@ -502,6 +520,7 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
             return
 
         self._async_note_verified()
+        self._note_state_read("bolt")
 
         new_data = deepcopy(self.data)
         new_data.locked = status.locked
@@ -509,6 +528,7 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
             new_data.battery_level = status.battery
         if new_data.sensor is not None and status.door_open is not None:
             new_data.sensor.opened = status.door_open
+            self._note_state_read("door")
 
         if new_data == self.data:
             return
@@ -732,11 +752,13 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
             status = await self.async_read_state_ble()
             if status is not None and status.locked is not None:
                 self._async_note_verified()
+                self._note_state_read("bolt")
                 new_data.locked = status.locked
                 if status.battery is not None:
                     new_data.battery_level = status.battery
                 if new_data.sensor is not None and status.door_open is not None:
                     new_data.sensor.opened = status.door_open
+                    self._note_state_read("door")
             else:
                 try:
                     state = await self.api.get_lock_state(self.lock_id)
@@ -745,6 +767,7 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
                     # not read is not an unlocked one, so report neither.
                     if state.locked in (State.locked, State.unlocked):
                         new_data.locked = state.locked == State.locked
+                        self._note_state_read("bolt")
                     else:
                         new_data.locked = None
                     # Read at the same moment as the bolt, where lock/detail's
@@ -757,6 +780,7 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
                         SensorState.closed,
                     ):
                         new_data.sensor.opened = state.opened == SensorState.opened
+                        self._note_state_read("door")
                 except ConfigEntryAuthFailed:
                     # A dead token isn't a flaky read - never tolerate it.
                     raise
@@ -926,6 +950,18 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
         if not self.data:
             return
 
+        if self._is_stale_report(event):
+            _LOGGER.debug("Lock %s: stale report, not applied", self.lock_id)
+            if self._contradicts(event) and self.connectable:
+                # One of the two is wrong, so the lock decides. Not started
+                # eagerly, so the rest of the same upload counts first.
+                self.hass.async_create_task(
+                    self.async_request_refresh(), eager_start=False
+                )
+            return
+
+        self._note_report(event)
+
         new_data = deepcopy(self.data)
         new_data.battery_level = event.battery_level
 
@@ -952,6 +988,54 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
                 # known state. A pending auto-lock timer still covers the
                 # unlocked case, and the next poll or lock event corrects it.
         self.async_set_updated_data(new_data)
+
+    def _is_stale_report(self, event: WebhookEvent) -> bool:
+        """Whether a report came too late to be applied.
+
+        TTLock can deliver reports late or out of order, and the lock stamps
+        them with a clock that may be off. One from before the last read or
+        command can confirm the state, and say who set it, but not change it.
+        One from before the newest report of its part, or uploaded more than
+        one poll interval after it was made, is not used at all.
+        """
+        # In UTC: local times repeat an hour when daylight saving ends.
+        made = dt_util.as_utc(event.lock_ts)
+        if dt_util.as_utc(event.server_ts) - made > self._poll_interval:
+            return True
+        part = _part_for_action(event.event.action)
+        if part is None:
+            return False
+
+        newest = self._newest_report.get(part)
+        if newest is not None and made < newest:
+            return True
+        read_at = self._last_state_read.get(part)
+        return read_at is not None and made < read_at and self._contradicts(event)
+
+    def _contradicts(self, event: WebhookEvent) -> bool:
+        """Whether a report says something else than the state shown now."""
+        action = event.event.action
+        part = _part_for_action(action)
+        if part == "bolt":
+            return self.data.locked is not (action is Action.lock)
+        if part == "door" and door_state_known(self.data.sensor):
+            return self.data.sensor.opened is not (action is Action.open)
+        return False
+
+    def _note_report(self, event: WebhookEvent) -> None:
+        """Note the newest report seen about the part it reports on."""
+        part = _part_for_action(event.event.action)
+        if part is not None:
+            self._newest_report[part] = dt_util.as_utc(event.lock_ts)
+
+    def _note_state_read(self, part: Part) -> None:
+        """Record that the state of a part was read or set just now.
+
+        When the answer is in, not when it was asked for: a report from in
+        between may be the newer of the two, and is checked with the lock. In
+        whole seconds, like the times locks put on their reports.
+        """
+        self._last_state_read[part] = dt_util.utcnow().replace(microsecond=0)
 
     @callback
     def _cancel_auto_lock(self) -> None:
@@ -1040,10 +1124,12 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
         if locked and not new_data.locked:
             new_data.last_reason = "Auto Lock"
         new_data.locked = locked
+        self._note_state_read("bolt")
         if battery is not None:
             new_data.battery_level = battery
         if new_data.sensor is not None and door_open is not None:
             new_data.sensor.opened = door_open
+            self._note_state_read("door")
 
         if new_data == self.data:
             return
@@ -1135,6 +1221,7 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
             res = await self.api.lock(self.lock_id)
             if res:
                 self.data.locked = True
+                self._note_state_read("bolt")
 
     async def unlock(self) -> None:
         """Try to unlock the lock."""
@@ -1142,6 +1229,7 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
             res = await self.api.unlock(self.lock_id)
             if res:
                 self.data.locked = False
+                self._note_state_read("bolt")
 
     async def set_auto_lock(self, on: bool) -> None:
         """Turn on/off Autolock."""
