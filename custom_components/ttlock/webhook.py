@@ -6,10 +6,12 @@ whenever a lock/passcode event happens. WebhookHandler.handle_webhook parses
 the payload into WebhookEvent models and dispatches SIGNAL_NEW_DATA, which
 LockUpdateCoordinator._process_webhook_data (coordinator.py) listens for.
 
-A second pass over the same records parses each into a LockActivity and
-dispatches SIGNAL_LOCK_ACTIVITY, which the event entities (event.py) listen
-for. It includes the failures and record types the lock state ignores, and it
-runs last so the state is up to date when an automation reacts to the event.
+Each record is parsed once into a LockActivity, which also projects to the
+stricter WebhookEvent when the lock state understands it. State events go out
+on SIGNAL_NEW_DATA; every parsed activity is dispatched on
+SIGNAL_LOCK_ACTIVITY after those state updates, which the event entities
+(event.py) listen for. Activities include failures and record types the lock
+state ignores.
 
 TTLock's console accepts one callback URL per developer application
 (client_id), not per TTLock account, but each config entry is one account
@@ -28,6 +30,7 @@ from typing import Any
 
 from aiohttp.web import Request
 from multidict import MultiDictProxy
+from pydantic import BaseModel
 
 from homeassistant.components import webhook
 from homeassistant.components.diagnostics import async_redact_data
@@ -99,6 +102,28 @@ def _json_or_raw(value: Any) -> Any:
         return json.loads(value)
     except (TypeError, ValueError):
         return value
+
+
+# Unknown event types raise ValueError; out-of-range dates raise OSError or
+# OverflowError.
+_RECORD_PARSE_ERRORS = (OSError, OverflowError, TypeError, ValueError)
+
+
+def _validate_record[ModelT: BaseModel](
+    model: type[ModelT], record: Any
+) -> ModelT | None:
+    """Validate one webhook record, returning None if it is malformed."""
+    try:
+        return model.model_validate(record)
+    except _RECORD_PARSE_ERRORS:
+        return None
+
+
+def _parse_record(record: Any) -> tuple[WebhookEvent | None, LockActivity | None]:
+    """Parse one webhook record into its state event and activity views."""
+    if (activity := _validate_record(LockActivity, record)) is None:
+        return None, None
+    return activity.state_event, activity
 
 
 class _WebhookGroup:
@@ -388,31 +413,28 @@ class WebhookHandler:
         self, hass: HomeAssistant, webhook_id: str, request: Request
     ) -> None:
         """Handle webhook callback."""
-        records: list[Any] = []
+        activities: list[LockActivity] = []
         try:
-            await self._dispatch_state(hass, request, records)
+            await self._dispatch_state(hass, request, activities)
         finally:
-            # Even if a later part of the payload was bad: the records before
-            # it have already reached the lock state.
-            self._dispatch_activity(hass, records)
+            # Even if a later part of the payload was bad: records already
+            # decoded have reached the lock state and queued activities.
+            self._dispatch_activity(hass, activities)
 
-    def _dispatch_activity(self, hass: HomeAssistant, records: list[Any]) -> None:
-        """Send each record that parses as lock activity, in arrival order."""
-        for record in records:
-            try:
-                activity = LockActivity.model_validate(record)
-            except (OSError, OverflowError, TypeError, ValueError):
-                # Say nothing here: the error quotes the record, which can hold
-                # a passcode. _dispatch_state has already warned about most.
-                continue
+    def _dispatch_activity(
+        self, hass: HomeAssistant, activities: list[LockActivity]
+    ) -> None:
+        """Send parsed lock activity, in arrival order."""
+        for activity in activities:
             async_dispatcher_send(hass, SIGNAL_LOCK_ACTIVITY, activity)
 
     async def _dispatch_state(
-        self, hass: HomeAssistant, request: Request, seen: list[Any]
+        self, hass: HomeAssistant, request: Request, activities: list[LockActivity]
     ) -> None:
-        """Send each record the lock state understands.
+        """Send each record the lock state understands, queueing activities.
 
-        Adds every decoded record to `seen`, understood or not.
+        Adds every decoded record that parses as lock activity to `activities`,
+        understood by the lock state or not.
         """
         success = False
         try:
@@ -438,14 +460,12 @@ class WebhookHandler:
                         logger.exception("Exception parsing webhook data")
                         continue
                     for record in records:
-                        seen.append(record)
-                        try:
-                            event = WebhookEvent.model_validate(record)
-                        except (OSError, OverflowError, TypeError, ValueError):
-                            # We don't know all event types, and a time out of
-                            # range is an OSError or OverflowError. A warning
-                            # shows by default, and a record can hold the
-                            # passcode typed at the lock.
+                        state_event, activity = _parse_record(record)
+                        if activity is not None:
+                            activities.append(activity)
+                        if state_event is None:
+                            # A warning shows by default, and a record can hold
+                            # the passcode typed at the lock.
                             logger.warning(
                                 "Ignoring unknown event type: %s",
                                 async_redact_data(record, TO_REDACT)
@@ -453,7 +473,7 @@ class WebhookHandler:
                                 else type(record).__name__,
                             )
                             continue
-                        async_dispatcher_send(hass, SIGNAL_NEW_DATA, event)
+                        async_dispatcher_send(hass, SIGNAL_NEW_DATA, state_event)
                         success = True
             else:
                 _LOGGER.debug("handle_webhook, empty payload: %s", await request.text())

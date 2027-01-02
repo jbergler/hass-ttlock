@@ -16,7 +16,7 @@ The integration talks to TTLock two ways:
 State reaches HA three ways, merged by `LockUpdateCoordinator`:
 
 1. **Polling** — `coordinator.py`, 15-minute interval. Each poll also fetches `lock/detail`, passage mode, and the gateway list, not just lock state.
-2. **Webhook push** — `webhook.py`, near-real-time. See its module docstring. `SIGNAL_NEW_DATA` carries the records the lock state understands to the coordinator. A second pass then sends every record that parses, including failures and unknown types, on `SIGNAL_LOCK_ACTIVITY` to the event entities; that signal never touches lock state.
+2. **Webhook push** — `webhook.py`, near-real-time. See its module docstring. Each record is parsed once into a lock activity, with a `WebhookEvent` projection when the lock state understands it. `SIGNAL_NEW_DATA` carries those state events to the coordinator; after the state updates, every parsed activity, including failures and unknown types, goes out on `SIGNAL_LOCK_ACTIVITY` to the event entities. That signal never touches lock state.
 3. **Local Bluetooth read** — serves the poll's state check when the lock is in range, and runs a 5-minute local refresh for locks the cloud cannot reach.
 
 **Don't** collapse the webhook path in favour of "just poll faster." **Don't** speed up polling to refresh the one value BLE already gives for free — a poll fetches more than lock state.

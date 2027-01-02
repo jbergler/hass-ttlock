@@ -27,6 +27,7 @@ from .const import (
     SIGNAL_LOCK_ACTIVITY,
 )
 from .coordinator import LockUpdateCoordinator, lock_coordinators
+from .lock import Lock
 from .models import ActivityType, LockActivity
 
 _LOGGER = logging.getLogger(__name__)
@@ -60,7 +61,7 @@ class LockActivityEvent(EventEntity):
     def __init__(self, coordinator: LockUpdateCoordinator, max_age: timedelta) -> None:
         """Initialize. A max_age of zero accepts activity of any age."""
         self._lock_id = coordinator.lock_id
-        self._lock_unique_id = f"{coordinator.unique_id}-lock"
+        self._lock_entity_unique_id = Lock.unique_id_for(coordinator)
         self._max_age = max_age
         self._attr_unique_id = f"{coordinator.unique_id}-lockactivityevent"
         self._attr_device_info = coordinator.device_info
@@ -111,7 +112,7 @@ class LockActivityEvent(EventEntity):
         # Filed under the lock, where people look for it. Without one (it can be
         # removed from the registry), under this entity.
         lock_entity_id = er.async_get(self.hass).async_get_entity_id(
-            "lock", DOMAIN, self._lock_unique_id
+            "lock", DOMAIN, self._lock_entity_unique_id
         )
         self.hass.bus.async_fire(
             EVENT_LOCK_ACTIVITY,

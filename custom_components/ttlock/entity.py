@@ -17,6 +17,11 @@ class BaseLockEntity(CoordinatorEntity[LockUpdateCoordinator], ABC):
 
     coordinator: LockUpdateCoordinator
 
+    @classmethod
+    def unique_id_for(cls, coordinator: LockUpdateCoordinator) -> str:
+        """Return the unique ID this entity class uses for a lock."""
+        return f"{coordinator.unique_id}-{cls.__name__.lower()}"
+
     def __init__(
         self,
         coordinator: LockUpdateCoordinator,
@@ -24,9 +29,7 @@ class BaseLockEntity(CoordinatorEntity[LockUpdateCoordinator], ABC):
         """Initialize."""
         super().__init__(coordinator)
         self._attr_device_info = coordinator.device_info
-        self._attr_unique_id = (
-            f"{coordinator.unique_id}-{self.__class__.__name__.lower()}"
-        )
+        self._attr_unique_id = self.unique_id_for(coordinator)
         self._update_from_coordinator()
 
         # self.entity_description = description

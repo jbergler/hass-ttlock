@@ -258,7 +258,7 @@ class TestHandleWebhook:
 
 
 class TestLockActivity:
-    """The second pass, which sends every record to the event entities."""
+    """Activity dispatch, which sends every record to the event entities."""
 
     @pytest.fixture
     def activities(self, hass: HomeAssistant) -> list[LockActivity]:
@@ -407,7 +407,7 @@ class TestLockActivity:
     async def test_no_secret_is_logged(
         self, hass: HomeAssistant, handler: WebhookHandler, activities, caplog
     ):
-        """The new pass logs nothing at all, at any level."""
+        """Malformed records log only the state warning, never a passcode."""
         caplog.set_level(logging.DEBUG)
         malformed = [
             {"keyboardPwd": "135790"},
@@ -431,8 +431,8 @@ class TestLockActivity:
         await handler.handle_webhook(hass, "wh-id", request)
 
         assert [a.operator for a in activities] == ["Unknown"]
-        # The opt-in debug line of the raw request is the state pass's, and older
-        # than lock activity. Everything else is checked, tracebacks included.
+        # The opt-in debug line of the raw request is older than lock activity.
+        # Everything else is checked, tracebacks included.
         lines = [
             caplog.handler.format(r)
             for r in caplog.records
@@ -440,15 +440,6 @@ class TestLockActivity:
         ]
         assert sum("Ignoring unknown event type" in line for line in lines) == 2
         assert not any("135790" in line for line in lines)
-
-        caplog.clear()
-        handler._dispatch_activity(hass, batch)
-
-        assert len(activities) == 2
-        assert not [
-            r for r in caplog.records if r.name.startswith("custom_components.ttlock")
-        ]
-        assert "135790" not in caplog.text
 
 
 class TestPerLockLogging:
