@@ -830,7 +830,12 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
         except Exception as err:
             raise _update_failed(err) from err
         else:
-            return merge_polled_state(base, new_data, self.data)
+            merged = merge_polled_state(base, new_data, self.data)
+            if self.data.locked and merged.locked is False:
+                # Nobody reported this unlock, so maybe nobody reports the
+                # auto-lock either. Counted from now: late rather than early.
+                self._handle_auto_lock(dt_util.now(), merged)
+            return merged
 
     def _slow_tier_due(self, last_fetched: datetime | None, now: datetime) -> bool:
         """Whether a slow-tier fetch is due, given when it last ran.
@@ -972,7 +977,7 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
                 self._cancel_auto_lock()
             elif state.locked == State.unlocked:
                 new_data.locked = False
-                self._handle_auto_lock(event.lock_ts)
+                self._handle_auto_lock(event.lock_ts, self.data)
 
             if state.locked is not None:
                 self._async_note_verified()
@@ -987,7 +992,16 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
                 # A closed door says nothing about the bolt: keep the last
                 # known state. A pending auto-lock timer still covers the
                 # unlocked case, and the next poll or lock event corrects it.
-        self.async_set_updated_data(new_data)
+
+        if not self.last_update_success:
+            # The lock is back, and a rejected token may have ended the polls.
+            self.async_set_updated_data(new_data)
+            return
+
+        # Otherwise not that way: it cancels a read that waits for the
+        # debounce, and puts off the poll.
+        self.data = new_data
+        self.async_update_listeners()
 
     def _is_stale_report(self, event: WebhookEvent) -> bool:
         """Whether a report came too late to be applied.
@@ -1048,13 +1062,13 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
         self._cancel_auto_lock()
         await super().async_shutdown()
 
-    def _handle_auto_lock(self, lock_ts: datetime):
+    def _handle_auto_lock(self, lock_ts: datetime, state: LockState):
         """Handle auto-locking the lock."""
 
         # a newer unlock restarts the lock's auto-lock countdown
         self._cancel_auto_lock()
 
-        auto_lock_delay = self.data.auto_lock_delay(lock_ts)
+        auto_lock_delay = state.auto_lock_delay(lock_ts)
 
         if auto_lock_delay is None:
             _LOGGER.debug("Auto-lock is disabled")
@@ -1066,8 +1080,10 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
             await asyncio.sleep(seconds)
             await self._async_verify_auto_lock()
 
-        self._auto_lock_task = self.hass.async_create_task(
-            _auto_locked(auto_lock_delay), eager_start=False
+        self._auto_lock_task = self.hass.async_create_background_task(
+            _auto_locked(auto_lock_delay),
+            name=f"ttlock auto-lock check for {self.lock_id}",
+            eager_start=False,
         )
 
     async def _async_verify_auto_lock(self) -> None:

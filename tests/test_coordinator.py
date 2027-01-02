@@ -2494,6 +2494,63 @@ class TestLockUpdateCoordinator:
             read.assert_awaited_once()
             assert coordinator.data.locked is (finally_ is LOCK_STATE_LOCKED)
 
+        async def test_a_waiting_read_survives_another_report(
+            self,
+            hass,
+            coordinator: LockUpdateCoordinator,
+            mock_api_responses,
+            lock_says,
+        ):
+            """The second read waits for the debounce, and a report that is
+            applied meanwhile, here one about neither the bolt nor the door,
+            must not cancel it: the door is unlocked.
+            """
+            slow = -timedelta(seconds=30)
+            mock_api_responses("default")
+            lock_says(LOCK_STATE_LOCKED)
+            await coordinator.async_refresh()
+            unlock = webhook_event(WEBHOOK_UNLOCK_10AM_UTC, made=slow)
+            coordinator._process_webhook_data(unlock)
+            await hass.async_block_till_done()
+            assert coordinator.data.locked is True
+
+            lock_says(LOCK_STATE_UNLOCKED)
+            coordinator._process_webhook_data(unlock)
+            await hass.async_block_till_done()
+            coordinator._process_webhook_data(
+                webhook_event({**WEBHOOK_LOCK_10AM_UTC, "recordType": 44}, made=slow)
+            )
+            async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=11))
+            await hass.async_block_till_done()
+
+            assert coordinator.data.locked is False
+
+        async def test_a_report_after_a_rejected_token_starts_the_polls_again(
+            self,
+            hass,
+            coordinator: LockUpdateCoordinator,
+            mock_api_responses,
+            monkeypatch,
+        ):
+            """Or the state it brought would be shown until the entry reloads."""
+            monkeypatch.setattr(ConfigEntry, "async_start_reauth_if_available", Mock())
+            mock_api_responses("default")
+            unsubscribe = coordinator.async_add_listener(lambda: None)
+            read = AsyncMock(side_effect=AuthFailed("rejected", 10003))
+            monkeypatch.setattr(coordinator.api, "get_lock_state", read)
+            await coordinator.async_refresh()
+            assert coordinator.last_update_success is False
+
+            coordinator._process_webhook_data(webhook_event(WEBHOOK_LOCK_10AM_UTC))
+            assert coordinator.last_update_success is True
+            read.reset_mock()
+            async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=31))
+            await hass.async_block_till_done()
+
+            read.assert_awaited_once()
+            assert coordinator.last_update_success is False
+            unsubscribe()
+
         async def test_a_report_from_while_a_read_was_queued_is_stale(
             self, hass, coordinator: LockUpdateCoordinator, monkeypatch, freezer
         ):
@@ -2518,6 +2575,47 @@ class TestLockUpdateCoordinator:
             )
 
             assert coordinator.data.locked is False
+
+        async def test_an_unlock_found_by_a_read_starts_the_auto_lock_countdown(
+            self,
+            hass,
+            coordinator: LockUpdateCoordinator,
+            mock_api_responses,
+            lock_says,
+        ):
+            """The lock then locks itself, and no report of that arrives."""
+            mock_api_responses("no_passage_mode")
+            lock_says(LOCK_STATE_LOCKED)
+            await coordinator.async_refresh()
+            coordinator.data.auto_lock_seconds = 1
+
+            lock_says(LOCK_STATE_UNLOCKED)
+            await coordinator.async_refresh()
+            assert coordinator.data.locked is False
+
+            lock_says(LOCK_STATE_LOCKED)
+            await asyncio.sleep(1.1)
+            await hass.async_block_till_done()
+
+            assert coordinator.data.locked is True
+
+        async def test_the_first_read_after_a_restart_starts_the_countdown_too(
+            self,
+            coordinator: LockUpdateCoordinator,
+            mock_api_responses,
+            lock_says,
+        ):
+            """The same poll finds the unlock and the auto-lock setting."""
+            mock_api_responses("no_passage_mode")
+            lock_says(LOCK_STATE_UNLOCKED)
+            coordinator.data.locked = True
+            assert coordinator.data.auto_lock_seconds is None
+
+            await coordinator.async_refresh()
+
+            assert coordinator.data.locked is False
+            assert coordinator._auto_lock_task is not None
+            coordinator._cancel_auto_lock()
 
         @pytest.mark.parametrize(
             ("command", "late", "locked"),
