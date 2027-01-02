@@ -15,11 +15,23 @@ The integration talks to TTLock two ways:
 
 State reaches HA three ways, merged by `LockUpdateCoordinator`:
 
-1. **Polling** — `coordinator.py`, 15-minute interval. Each poll also fetches `lock/detail`, passage mode, and the gateway list, not just lock state.
+1. **Polling** — `coordinator.py`, every 30 minutes by default. Each poll also fetches `lock/detail`, passage mode, and the gateway list, not just lock state.
 2. **Webhook push** — `webhook.py`, near-real-time. See its module docstring.
 3. **Local Bluetooth read** — serves the poll's state check when the lock is in range, and runs a 5-minute local refresh for locks the cloud cannot reach.
 
 **Don't** collapse the webhook path in favour of "just poll faster." **Don't** speed up polling to refresh the one value BLE already gives for free — a poll fetches more than lock state.
+
+### Which source counts
+
+Reads and commands are timed by Home Assistant's clock. A webhook report carries the lock's own clock, which may be off, and can arrive late or out of order. So for the bolt and the door separately, `LockUpdateCoordinator` keeps when the newest report was made and when the state was last read or set:
+
+- A report from before the last read or command can confirm the state — and so name the operator and start the auto-lock countdown — but never change it.
+- A report from before the newest one, or uploaded more than a poll interval after it was made, is not used at all.
+- When a report that isn't applied contradicts the state, the lock is read again, through HA's debounced refresh. A stale report alone never decides.
+
+Because of that last rule, a wrong guess normally costs a read, not a wrong state.
+
+**Known limit:** when two things happen within seconds of each other, such as an unlock while the lock is being read, HA can show the wrong state until the next poll. **Don't** add bookkeeping to order such events more precisely. That was tried: it took four times the code, for cases that are rare. If they ever matter, give each lock a single reader that is separate from the poll.
 
 ## Auth failures
 

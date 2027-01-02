@@ -385,8 +385,8 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
         self._auto_lock_task: asyncio.Task | None = None
 
         # Newest report seen about each part, by the lock's clock, and when we
-        # last read or set that part's state, by ours. Reports older than either
-        # are stale; both are in-memory, so a restart forgets the order.
+        # last read or set that part's state, by ours - see _is_stale_report.
+        # Both are in-memory, so a restart forgets the order.
         self._newest_report: dict[Part, datetime] = {}
         self._last_state_read: dict[Part, datetime] = {}
 
@@ -952,6 +952,12 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
 
         if self._is_stale_report(event):
             _LOGGER.debug("Lock %s: stale report, not applied", self.lock_id)
+            if self._contradicts(event) and self.connectable:
+                # One of the two is wrong, so the lock decides. Not started
+                # eagerly, so the rest of the same upload counts first.
+                self.hass.async_create_task(
+                    self.async_request_refresh(), eager_start=False
+                )
             return
 
         self._note_report(event)
@@ -984,12 +990,15 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
         self.async_set_updated_data(new_data)
 
     def _is_stale_report(self, event: WebhookEvent) -> bool:
-        """Whether a report is older than what we know or older than a poll.
+        """Whether a report came too late to be applied.
 
-        A report is ignored when its lock timestamp is older than the newest
-        report of the same part, older than the last state read of that part,
-        or more than one poll interval old when it reached the cloud.
+        TTLock can deliver reports late or out of order, and the lock stamps
+        them with a clock that may be off. One from before the last read or
+        command can confirm the state, and say who set it, but not change it.
+        One from before the newest report of its part, or uploaded more than
+        one poll interval after it was made, is not used at all.
         """
+        # In UTC: local times repeat an hour when daylight saving ends.
         made = dt_util.as_utc(event.lock_ts)
         if dt_util.as_utc(event.server_ts) - made > self._poll_interval:
             return True
@@ -1001,7 +1010,17 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
         if newest is not None and made < newest:
             return True
         read_at = self._last_state_read.get(part)
-        return read_at is not None and made < read_at
+        return read_at is not None and made < read_at and self._contradicts(event)
+
+    def _contradicts(self, event: WebhookEvent) -> bool:
+        """Whether a report says something else than the state shown now."""
+        action = event.event.action
+        part = _part_for_action(action)
+        if part == "bolt":
+            return self.data.locked is not (action is Action.lock)
+        if part == "door" and door_state_known(self.data.sensor):
+            return self.data.sensor.opened is not (action is Action.open)
+        return False
 
     def _note_report(self, event: WebhookEvent) -> None:
         """Note the newest report seen about the part it reports on."""
@@ -1009,9 +1028,14 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
         if part is not None:
             self._newest_report[part] = dt_util.as_utc(event.lock_ts)
 
-    def _note_state_read(self, part: Part, at: datetime | None = None) -> None:
-        """Record when the state of a part was last read or set."""
-        self._last_state_read[part] = dt_util.utcnow() if at is None else at
+    def _note_state_read(self, part: Part) -> None:
+        """Record that the state of a part was read or set just now.
+
+        When the answer is in, not when it was asked for: a report from in
+        between may be the newer of the two, and is checked with the lock. In
+        whole seconds, like the times locks put on their reports.
+        """
+        self._last_state_read[part] = dt_util.utcnow().replace(microsecond=0)
 
     @callback
     def _cancel_auto_lock(self) -> None:
@@ -1193,21 +1217,19 @@ class LockUpdateCoordinator(DataUpdateCoordinator[LockState]):
 
     async def lock(self) -> None:
         """Try to lock the lock."""
-        started = dt_util.utcnow()
         with lock_action(self):
             res = await self.api.lock(self.lock_id)
             if res:
                 self.data.locked = True
-                self._note_state_read("bolt", at=started)
+                self._note_state_read("bolt")
 
     async def unlock(self) -> None:
         """Try to unlock the lock."""
-        started = dt_util.utcnow()
         with lock_action(self):
             res = await self.api.unlock(self.lock_id)
             if res:
                 self.data.locked = False
-                self._note_state_read("bolt", at=started)
+                self._note_state_read("bolt")
 
     async def set_auto_lock(self, on: bool) -> None:
         """Turn on/off Autolock."""

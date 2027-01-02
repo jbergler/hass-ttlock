@@ -25,7 +25,7 @@ from custom_components.ttlock.const import (
     TT_CAPTURE,
     TT_LOCKS,
 )
-from custom_components.ttlock.models import Gateway, LockSummary, WebhookEvent
+from custom_components.ttlock.models import Gateway, LockSummary
 from custom_components.ttlock.webhook import WebhookHandler
 from homeassistant.components.application_credentials import (
     ClientCredential,
@@ -40,7 +40,7 @@ from homeassistant.helpers.network import NoURLAvailableError
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 
-from .const import WEBHOOK_LOCK_10AM_UTC
+from .const import WEBHOOK_LOCK_10AM_UTC, webhook_event
 
 TOKEN_URL = "https://euapi.ttlock.com/oauth2/token"
 
@@ -80,9 +80,7 @@ async def test_reload_releases_the_webhook_listener(
     await hass.async_block_till_done()
     assert hass.data[DOMAIN][entry.entry_id][TT_LOCKS][0] is not stale
 
-    async_dispatcher_send(
-        hass, SIGNAL_NEW_DATA, WebhookEvent.model_validate(WEBHOOK_LOCK_10AM_UTC)
-    )
+    async_dispatcher_send(hass, SIGNAL_NEW_DATA, webhook_event(WEBHOOK_LOCK_10AM_UTC))
     await hass.async_block_till_done()
 
     assert stale.data.locked is False

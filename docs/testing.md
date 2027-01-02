@@ -12,6 +12,8 @@ Tests live in `tests/`, mirroring `pytest_homeassistant_custom_component` conven
 
 The whole `TTLockApi` surface is mocked via `mock_api_responses` keyed by scenario name — look there before adding a new one-off mock. No test needs network or real TTLock credentials.
 
+The webhook payloads in `tests/const.py` keep a fixed date. Once a test has read the lock, a report that old can no longer change its state, so build current ones with `webhook_event(payload)`, and late ones with `webhook_event(payload, made=-timedelta(...))`.
+
 ## Type checker: `ty`, not mypy / pyright
 
 This repo uses [`ty`](https://github.com/astral-sh/ty) (Astral's type checker). Where `ty` flags a genuine tool/stub-precision limitation rather than a real bug — for example:
